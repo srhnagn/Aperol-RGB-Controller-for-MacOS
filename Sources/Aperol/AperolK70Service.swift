@@ -7,61 +7,8 @@ import Foundation
 @preconcurrency import IOKit.hid
 import SwiftUI
 
-/// Represents a customizable, user-editable color preset.
-public struct ColorPreset: Identifiable, Codable, Equatable, Sendable {
-    public var id: UUID
-    public var name: String
-    public var red: Double
-    public var green: Double
-    public var blue: Double
-
-    public init(id: UUID = UUID(), name: String, red: Double, green: Double, blue: Double) {
-        self.id = id
-        self.name = name
-        self.red = red
-        self.green = green
-        self.blue = blue
-    }
-
-    public var color: Color {
-        Color(red: red, green: green, blue: blue)
-    }
-
-    public var hexString: String {
-        let r = Int((red * 255.0).rounded())
-        let g = Int((green * 255.0).rounded())
-        let b = Int((blue * 255.0).rounded())
-        return String(format: "#%02X%02X%02X", r, g, b)
-    }
-}
-
-/// Represents the color saved to a specific hardware profile slot.
-public struct HardwareSlotColor: Codable, Equatable, Sendable {
-    public var r: UInt8
-    public var g: UInt8
-    public var b: UInt8
-
-    public init(r: UInt8, g: UInt8, b: UInt8) {
-        self.r = r
-        self.g = g
-        self.b = b
-    }
-
-    public var color: Color {
-        Color(red: Double(r) / 255.0, green: Double(g) / 255.0, blue: Double(b) / 255.0)
-    }
-
-    public var hexString: String {
-        String(format: "#%02X%02X%02X", r, g, b)
-    }
-}
-
-/// Native IOKit USB HID controller for Corsair K70 MK.2 RGB keyboard.
-/// Fully implements the reverse-engineered hardware SPI Flash storage protocol:
-/// - Single-interface synchronous Feature Report control (0xFFC2:0x0004)
-/// - All 7 onboard NXP filesystem files per slot:
-///   "PROFILE.DAT", "PROFILE.I", "PROFILE.MAP", "lght_00.d", "lght_00.k", "lght_00.r", "lghtcnt.cnt"
-/// - SPI NOR Flash commit (0x07 0x17 0x0E 0x00) with 5.0s sector erase settle time.
+/// Native macOS IOKit USB HID controller for Corsair K70 RGB MK.2 with iCUE 4.33.138 NXP protocol parity.
+/// Zero root privileges, zero background daemons, and 0 MB residual RAM when quit.
 @MainActor
 public final class AperolK70Service: ObservableObject {
     public static let shared = AperolK70Service()
@@ -79,94 +26,142 @@ public final class AperolK70Service: ObservableObject {
 
     public static let maxOnboardSlots: Int = 3
 
+    // MARK: - Published State
+
     @Published public private(set) var isConnected: Bool = false
     @Published public private(set) var deviceName: String = "Corsair K70 RGB MK.2"
-    @Published public var selectedColor: Color = Color(red: 1.0, green: 0.0, blue: 0.0) {
+    @Published public private(set) var deviceInfo: NxpDeviceInfo?
+
+    @Published public var activeSlot: Int = 1 {
         didSet {
-            if isTopButtonsAutoSynced {
-                syncTopButtonsToActiveColor(selectedColor)
+            let clamped = max(1, min(3, activeSlot))
+            if activeSlot != clamped {
+                activeSlot = clamped
+                return
+            }
+            UserDefaults.standard.set(activeSlot, forKey: "AperolActiveSlot_v2")
+        }
+    }
+
+    @Published public var slots: [Int: HardwareSlotProfile] = [:] {
+        didSet { saveSlotsCache() }
+    }
+
+    @Published public var hardwareBrightness: NxpHardwareBrightness = .high {
+        didSet {
+            UserDefaults.standard.set(hardwareBrightness.rawValue, forKey: "AperolHardwareBrightness_v2")
+        }
+    }
+
+    @Published public var pollingRate: NxpPollingRate = .hz1000
+    @Published public var layoutOverride: NxpHardwareLayout? = nil {
+        didSet {
+            if let layoutOverride {
+                UserDefaults.standard.set(Int(layoutOverride.rawValue), forKey: "AperolLayoutOverride_v2")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "AperolLayoutOverride_v2")
             }
         }
     }
-    @Published public var brightness: Double = 1.0
-    @Published public var statusMessage: String?
-    @Published public var isWriting: Bool = false
-    @Published public var selectedSlot: Int = 1 {
-        didSet {
-            UserDefaults.standard.set(selectedSlot, forKey: "AperolActiveSlot_v1")
-        }
-    }
-    @Published public var savedSlots: Set<Int> = [1, 2, 3]
-    @Published public var slotProfiles: [Int: HardwareSlotColor] = [:]
+
     @Published public var presets: [ColorPreset] = []
     @Published public var hoveredPresetId: UUID? = nil
     @Published public var editingPresetId: UUID? = nil
+
+    @Published public private(set) var isBusy: Bool = false
+    @Published public private(set) var operationProgress: Double = 0.0
+    @Published public var statusMessage: String?
     @Published public private(set) var isStreaming: Bool = false
     @Published public var copiedHex: Bool = false
-    public var hasUserInteractedWithColor: Bool = false
 
-    // MARK: - Top Buttons & WinLock Controls
-    @Published public var isTopButtonsAutoSynced: Bool = true {
+    @Published public var profileSwitchIndicatorColor: RGBColor = .aperolOrange {
         didSet {
-            UserDefaults.standard.set(isTopButtonsAutoSynced, forKey: "AperolTopButtonsAutoSynced_v2")
-            if isTopButtonsAutoSynced {
-                syncTopButtonsToActiveColor(selectedColor)
-            }
+            UserDefaults.standard.set(profileSwitchIndicatorColor.hexString, forKey: "AperolSwitchIndicatorHex_v2")
         }
     }
-    @Published public var isWinLockDisabled: Bool = false {
+    @Published public var profileSwitchIndicatorSeconds: Int = 2 {
         didSet {
-            UserDefaults.standard.set(isWinLockDisabled, forKey: "AperolWinLockDisabled_v1")
-            sendWinLockDisabledReport(isWinLockDisabled)
+            UserDefaults.standard.set(profileSwitchIndicatorSeconds, forKey: "AperolSwitchIndicatorSec_v2")
         }
     }
-    @Published public var winLockLockedColor: Color = Color(red: 1.0, green: 0.0, blue: 0.0) {
-        didSet {
-            UserDefaults.standard.set(Self.hexFromColor(winLockLockedColor), forKey: "AperolWinLockLockedHex_v1")
-            if hasUserInteractedWithColor { applyLiveColor(selectedColor) }
-        }
-    }
-    @Published public var winLockUnlockedColor: Color = Color(red: 1.0, green: 0.0, blue: 0.0) {
-        didSet {
-            UserDefaults.standard.set(Self.hexFromColor(winLockUnlockedColor), forKey: "AperolWinLockUnlockedHex_v1")
-            if hasUserInteractedWithColor { applyLiveColor(selectedColor) }
-        }
-    }
-    @Published public var profileButtonColor: Color = Color(red: 1.0, green: 0.0, blue: 0.0) {
-        didSet {
-            UserDefaults.standard.set(Self.hexFromColor(profileButtonColor), forKey: "AperolProfileButtonHex_v1")
-            if hasUserInteractedWithColor { applyLiveColor(selectedColor) }
-        }
-    }
-    @Published public var brightnessButtonColor: Color = Color(red: 1.0, green: 0.0, blue: 0.0) {
-        didSet {
-            UserDefaults.standard.set(Self.hexFromColor(brightnessButtonColor), forKey: "AperolBrightnessButtonHex_v1")
-            if hasUserInteractedWithColor { applyLiveColor(selectedColor) }
-        }
-    }
+
+    // MARK: - Private State
 
     private var hidManager: IOHIDManager?
     private var connectedDevice: IOHIDDevice? // 0xFFC2:0x0004
     private let hardwareQueue = DispatchQueue(label: "com.aperol.k70.hardware-flash", qos: .userInitiated)
-    private var isInitialized: Bool = false
+    private var isSoftwareInitialized: Bool = false
     private var lastStreamTime: Date = Date.distantPast
-    private var zoneWorkItem: DispatchWorkItem?
+    private var lastSentPlanar: (r: [UInt8], g: [UInt8], b: [UInt8])?
 
     private init() {
+        loadSettings()
         loadPresets()
-        loadSavedSlots()
-        loadSlotProfiles()
-        if let initialColor = slotProfiles[selectedSlot]?.color {
-            self.selectedColor = initialColor
-        }
-        loadTopButtonSettings()
+        loadSlotsCache()
         setupHIDManager()
-        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.releaseToHardwareMode() }
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.releaseToHardwareMode()
+            }
         }
     }
 
-    // MARK: - Presets Storage
+    // MARK: - Computed Helpers
+
+    public var currentSlotProfile: HardwareSlotProfile {
+        get {
+            slots[activeSlot] ?? HardwareSlotProfile.defaultSlot(activeSlot, primaryColor: .aperolOrange)
+        }
+        set {
+            var updated = newValue
+            updated.slot = activeSlot
+            slots[activeSlot] = updated
+        }
+    }
+
+    public var effectiveLayout: NxpHardwareLayout {
+        layoutOverride ?? deviceInfo?.layout ?? .us
+    }
+
+    public var currentHexColor: String {
+        currentSlotProfile.lighting.primaryColor.hexString
+    }
+
+    // MARK: - Local Settings & Presets Persistence
+
+    private func loadSettings() {
+        let defaults = UserDefaults.standard
+        if let savedSlot = defaults.object(forKey: "AperolActiveSlot_v2") as? Int, (1...3).contains(savedSlot) {
+            self.activeSlot = savedSlot
+        } else if let legacySlot = defaults.object(forKey: "AperolActiveSlot_v1") as? Int, (1...3).contains(legacySlot) {
+            self.activeSlot = legacySlot
+        } else {
+            self.activeSlot = 1
+        }
+
+        if let rawBright = defaults.object(forKey: "AperolHardwareBrightness_v2") as? Int,
+           let parsed = NxpHardwareBrightness(rawValue: UInt8(clamping: rawBright)) {
+            self.hardwareBrightness = parsed
+        }
+
+        if let rawLayout = defaults.object(forKey: "AperolLayoutOverride_v2") as? Int,
+           let parsedLayout = NxpHardwareLayout(rawValue: UInt8(clamping: rawLayout)) {
+            self.layoutOverride = parsedLayout
+        }
+
+        if let hex = defaults.string(forKey: "AperolSwitchIndicatorHex_v2"),
+           let col = RGBColor(hex: hex) {
+            self.profileSwitchIndicatorColor = col
+        }
+        let sec = defaults.integer(forKey: "AperolSwitchIndicatorSec_v2")
+        if (1...10).contains(sec) {
+            self.profileSwitchIndicatorSeconds = sec
+        }
+    }
 
     private func loadPresets() {
         let defaults = UserDefaults.standard
@@ -196,34 +191,23 @@ public final class AperolK70Service: ObservableObject {
     }
 
     public func addCurrentColorAsPreset(named: String? = nil) {
-        let nsColor = NSColor(selectedColor).usingColorSpace(.sRGB) ?? NSColor(selectedColor)
-        let r = Double(nsColor.redComponent)
-        let g = Double(nsColor.greenComponent)
-        let b = Double(nsColor.blueComponent)
-        let name = named ?? "Custom \(currentHexColor)"
-        let newPreset = ColorPreset(name: name, red: r, green: g, blue: b)
-        presets.append(newPreset)
+        let col = currentSlotProfile.lighting.primaryColor
+        let name = named ?? "Custom \(col.hexString)"
+        presets.append(
+            ColorPreset(
+                name: name,
+                red: Double(col.r) / 255.0,
+                green: Double(col.g) / 255.0,
+                blue: Double(col.b) / 255.0
+            )
+        )
         savePresets()
-        statusMessage = "Added Preset: \(name)"
-    }
-
-    public func deletePreset(at offsets: IndexSet) {
-        presets.remove(atOffsets: offsets)
-        savePresets()
+        statusMessage = "Added preset: \(name)"
     }
 
     public func renamePreset(id: UUID, name: String) {
         guard let i = presets.firstIndex(where: { $0.id == id }) else { return }
         presets[i].name = name
-        savePresets()
-    }
-
-    public func setPresetColor(id: UUID, color: Color) {
-        guard let i = presets.firstIndex(where: { $0.id == id }) else { return }
-        let ns = NSColor(color).usingColorSpace(.sRGB) ?? NSColor(color)
-        presets[i].red = Double(ns.redComponent)
-        presets[i].green = Double(ns.greenComponent)
-        presets[i].blue = Double(ns.blueComponent)
         savePresets()
     }
 
@@ -237,148 +221,126 @@ public final class AperolK70Service: ObservableObject {
         loadPresets()
     }
 
-    private func loadSavedSlots() {
-        if let array = UserDefaults.standard.array(forKey: "AperolSavedSlots_v2") as? [Int] {
-            self.savedSlots = Set(array)
-        } else {
-            self.savedSlots = [1, 2, 3]
-        }
-        if let savedSlot = UserDefaults.standard.object(forKey: "AperolActiveSlot_v1") as? Int, (1...3).contains(savedSlot) {
-            self.selectedSlot = savedSlot
-        } else {
-            self.selectedSlot = 2
-        }
-    }
-
-    private func markSlotSaved(_ slot: Int) {
-        savedSlots.insert(slot)
-        UserDefaults.standard.set(Array(savedSlots), forKey: "AperolSavedSlots_v2")
-    }
-
-    private func loadSlotProfiles() {
+    private func loadSlotsCache() {
         let defaults = UserDefaults.standard
-        if let data = defaults.data(forKey: "AperolSlotProfiles_v2"),
-           let decoded = try? JSONDecoder().decode([Int: HardwareSlotColor].self, from: data),
+        if let data = defaults.data(forKey: "AperolSlotsCache_v2"),
+           let decoded = try? JSONDecoder().decode([Int: HardwareSlotProfile].self, from: data),
            !decoded.isEmpty {
-            self.slotProfiles = decoded
+            self.slots = decoded
         } else {
-            self.slotProfiles = [
-                1: HardwareSlotColor(r: 255, g: 0, b: 0),
-                2: HardwareSlotColor(r: 70, g: 255, b: 0),
-                3: HardwareSlotColor(r: 154, g: 220, b: 231)
+            self.slots = [
+                1: HardwareSlotProfile.defaultSlot(1, primaryColor: .pureRed),
+                2: HardwareSlotProfile.defaultSlot(2, primaryColor: .aperolOrange),
+                3: HardwareSlotProfile.defaultSlot(3, primaryColor: .deepCyan)
             ]
-            saveSlotProfiles()
+            saveSlotsCache()
         }
     }
 
-    public func saveSlotProfiles() {
-        if let encoded = try? JSONEncoder().encode(slotProfiles) {
-            UserDefaults.standard.set(encoded, forKey: "AperolSlotProfiles_v2")
+    private func saveSlotsCache() {
+        if let encoded = try? JSONEncoder().encode(slots) {
+            UserDefaults.standard.set(encoded, forKey: "AperolSlotsCache_v2")
         }
     }
 
-    public func resetFactoryProfiles() {
-        self.slotProfiles = [
-            1: HardwareSlotColor(r: 255, g: 0, b: 0),
-            2: HardwareSlotColor(r: 70, g: 255, b: 0),
-            3: HardwareSlotColor(r: 154, g: 220, b: 231)
-        ]
-        saveSlotProfiles()
-        if let current = slotProfiles[selectedSlot] {
-            selectedColor = current.color
-        }
-        flashAllProfilesToHardware(targetSlot: selectedSlot)
-    }
+    // MARK: - Live Editing Mutators
 
-    // MARK: - Top Buttons & WinLock Settings Persistence
-
-    private func loadTopButtonSettings() {
-        let defaults = UserDefaults.standard
-        self.isWinLockDisabled = defaults.bool(forKey: "AperolWinLockDisabled_v1")
-        if defaults.object(forKey: "AperolTopButtonsAutoSynced_v2") != nil {
-            self.isTopButtonsAutoSynced = defaults.bool(forKey: "AperolTopButtonsAutoSynced_v2")
+    public func updateActiveLighting(_ mutate: (inout HardwareLightingConfig) -> Void) {
+        var profile = currentSlotProfile
+        mutate(&profile.lighting)
+        profile.loadedFromKeyboard = false
+        currentSlotProfile = profile
+        if profile.lighting.mode == .staticLighting {
+            previewCurrentSlotLive()
         } else {
-            self.isTopButtonsAutoSynced = true
+            statusMessage = "\(profile.lighting.mode.displayName) — click Save Slot \(activeSlot) to run on MCU"
         }
+    }
 
-        if isTopButtonsAutoSynced {
-            self.winLockLockedColor = selectedColor
-            self.winLockUnlockedColor = selectedColor
-            self.profileButtonColor = selectedColor
-            self.brightnessButtonColor = selectedColor
+    public func updateActiveTopButtons(_ mutate: (inout TopButtonColors) -> Void) {
+        var profile = currentSlotProfile
+        mutate(&profile.topButtons)
+        profile.loadedFromKeyboard = false
+        currentSlotProfile = profile
+        if profile.lighting.mode == .staticLighting {
+            previewCurrentSlotLive()
+        } else if let device = connectedDevice, !isBusy {
+            let resolved = profile.topButtons.resolved(primary: profile.lighting.primaryColor)
+            let slot = activeSlot
+            hardwareQueue.async {
+                _ = Self.sendReport(NxpProtocol.winLockColorPacket(slot: slot, locked: false, color: resolved.winLockUnlocked), to: device)
+                _ = Self.sendReport(NxpProtocol.winLockColorPacket(slot: slot, locked: true, color: resolved.winLockLocked), to: device)
+            }
+            statusMessage = "Updated top button colors — Save Slot \(activeSlot) to persist"
+        }
+    }
+
+    public func updateActiveSlotName(_ newName: String) {
+        var profile = currentSlotProfile
+        profile.name = newName
+        profile.loadedFromKeyboard = false
+        currentSlotProfile = profile
+    }
+
+    public func paintLed(id: String, color: RGBColor, commitPreview: Bool = true) {
+        var profile = currentSlotProfile
+        profile.lighting.mode = .staticLighting
+        profile.lighting.isPerKeyCustom = true
+        profile.lighting.perKeyColors[id] = color
+        profile.loadedFromKeyboard = false
+        currentSlotProfile = profile
+        if commitPreview {
+            previewCurrentSlotLive()
+        }
+    }
+
+    public func paintZone(_ zone: K70Zone, color: RGBColor) {
+        if zone == .all {
+            fillAllUniform(color: color)
+            return
+        }
+        var profile = currentSlotProfile
+        profile.lighting.mode = .staticLighting
+        if zone == .topButtons {
+            profile.topButtons.autoSync = false
+            profile.topButtons.profile = color
+            profile.topButtons.brightness = color
+            profile.topButtons.winLockLocked = color
+            profile.topButtons.winLockUnlocked = color
         } else {
-            if let hex = defaults.string(forKey: "AperolWinLockLockedHex_v1"), let c = Self.colorFromHex(hex) {
-                self.winLockLockedColor = c
-            } else {
-                self.winLockLockedColor = selectedColor
-            }
-            if let hex = defaults.string(forKey: "AperolWinLockUnlockedHex_v1"), let c = Self.colorFromHex(hex) {
-                self.winLockUnlockedColor = c
-            } else {
-                self.winLockUnlockedColor = selectedColor
-            }
-            if let hex = defaults.string(forKey: "AperolProfileButtonHex_v1"), let c = Self.colorFromHex(hex) {
-                self.profileButtonColor = c
-            } else {
-                self.profileButtonColor = selectedColor
-            }
-            if let hex = defaults.string(forKey: "AperolBrightnessButtonHex_v1"), let c = Self.colorFromHex(hex) {
-                self.brightnessButtonColor = c
-            } else {
-                self.brightnessButtonColor = selectedColor
+            profile.lighting.isPerKeyCustom = true
+            for id in K70KeyMap.ids(in: zone) {
+                if let led = K70KeyMap.byId[id], !led.isProtected {
+                    profile.lighting.perKeyColors[id] = color
+                }
             }
         }
+        profile.loadedFromKeyboard = false
+        currentSlotProfile = profile
+        previewCurrentSlotLive()
     }
 
-    public func syncTopButtonsToActiveColor(_ color: Color) {
-        winLockLockedColor = color
-        winLockUnlockedColor = color
-        profileButtonColor = color
-        brightnessButtonColor = color
-        if hasUserInteractedWithColor {
-            applyLiveColor(color)
+    public func fillAllUniform(color: RGBColor) {
+        var profile = currentSlotProfile
+        profile.lighting.mode = .staticLighting
+        profile.lighting.primaryColor = color
+        profile.lighting.isPerKeyCustom = false
+        profile.lighting.perKeyColors.removeAll()
+        if profile.topButtons.autoSync {
+            profile.topButtons = TopButtonColors(
+                autoSync: true,
+                profile: color,
+                brightness: color,
+                winLockLocked: color,
+                winLockUnlocked: color
+            )
         }
+        profile.loadedFromKeyboard = false
+        currentSlotProfile = profile
+        previewCurrentSlotLive()
     }
 
-    public func sendWinLockDisabledReport(_ disabled: Bool) {
-        guard let device = connectedDevice else { return }
-        _ = Self.sendReport([0x07, 0x48, disabled ? 0x00 : 0x80, 0x00], to: device)
-        statusMessage = disabled ? "WinLock Key Action Disabled" : "WinLock Key Action Enabled"
-    }
-
-    public func syncAllTopButtonsToSelectedColor() {
-        isTopButtonsAutoSynced = true
-        syncTopButtonsToActiveColor(selectedColor)
-        statusMessage = "Synced all top button colors with active profile"
-    }
-
-    public func matchWinLockUnlockedToLocked() {
-        winLockUnlockedColor = winLockLockedColor
-        applyLiveColor(selectedColor)
-        statusMessage = "WinLock unlocked color matched to locked color"
-    }
-
-    public static func hexFromColor(_ color: Color) -> String {
-        let nsColor = NSColor(color).usingColorSpace(.sRGB) ?? NSColor(color)
-        let r = Int((nsColor.redComponent * 255.0).rounded())
-        let g = Int((nsColor.greenComponent * 255.0).rounded())
-        let b = Int((nsColor.blueComponent * 255.0).rounded())
-        return String(format: "#%02X%02X%02X", r, g, b)
-    }
-
-    public static func colorFromHex(_ hex: String) -> Color? {
-        var cleanHex = hex.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        if cleanHex.hasPrefix("#") {
-            cleanHex.removeFirst()
-        }
-        guard cleanHex.count == 6, let rgb = UInt32(cleanHex, radix: 16) else { return nil }
-        let r = Double((rgb >> 16) & 0xFF) / 255.0
-        let g = Double((rgb >> 8) & 0xFF) / 255.0
-        let b = Double(rgb & 0xFF) / 255.0
-        return Color(red: r, green: g, blue: b)
-    }
-
-    // MARK: - HID Management (0xFFC2:0x0004 Feature Report Interface)
+    // MARK: - HID Discovery (0xFFC2:0x0004 Feature Report Interface)
 
     private func isOutLightingInterface(_ device: IOHIDDevice) -> Bool {
         let usagePage = IOHIDDeviceGetProperty(device, kIOHIDPrimaryUsagePageKey as CFString) as? Int ?? 0
@@ -400,7 +362,7 @@ public final class AperolK70Service: ObservableObject {
         ]
         IOHIDManagerSetDeviceMatching(manager, matchingCriteria as CFDictionary)
 
-        let matchingCallback: IOHIDDeviceCallback = { context, result, sender, device in
+        let matchingCallback: IOHIDDeviceCallback = { context, _, _, device in
             guard let context else { return }
             let service = Unmanaged<AperolK70Service>.fromOpaque(context).takeUnretainedValue()
             Task { @MainActor in
@@ -408,7 +370,7 @@ public final class AperolK70Service: ObservableObject {
             }
         }
 
-        let removalCallback: IOHIDDeviceCallback = { context, result, sender, device in
+        let removalCallback: IOHIDDeviceCallback = { context, _, _, device in
             guard let context else { return }
             let service = Unmanaged<AperolK70Service>.fromOpaque(context).takeUnretainedValue()
             Task { @MainActor in
@@ -436,7 +398,6 @@ public final class AperolK70Service: ObservableObject {
               Self.supportedProductIDs.contains(productID) else {
             return
         }
-
         guard isOutLightingInterface(device) else { return }
 
         if let name = IOHIDDeviceGetProperty(device, kIOHIDProductKey as CFString) as? String {
@@ -445,528 +406,638 @@ public final class AperolK70Service: ObservableObject {
 
         self.connectedDevice = device
         self.isConnected = true
-        self.statusMessage = "Connected: \(deviceName)"
+        self.isSoftwareInitialized = false
+        self.lastSentPlanar = nil
+        self.statusMessage = "Connected: \(deviceName) — reading onboard profiles..."
+        syncFromKeyboard()
     }
 
     private func deviceDetached(_ device: IOHIDDevice) {
         if connectedDevice == device {
             connectedDevice = nil
             isConnected = false
-            isInitialized = false
-            statusMessage = "Device Disconnected"
+            isSoftwareInitialized = false
+            isStreaming = false
+            lastSentPlanar = nil
+            deviceInfo = nil
+            statusMessage = "Device disconnected"
         }
     }
 
-    // MARK: - Proven Synchronous HID Transport (from K70HardwareProfileBurner)
+    // MARK: - Synchronous IOKit NXP Transport
 
     @discardableResult
-    nonisolated private static func sendReport(
-        _ bytes: [UInt8],
-        to device: IOHIDDevice
-    ) -> Bool {
-        var pkt = [UInt8](repeating: 0, count: 64)
-        for (i, b) in bytes.enumerated() where i < 64 { pkt[i] = b }
+    nonisolated private static func sendReport(_ bytes: [UInt8], to device: IOHIDDevice) -> Bool {
+        let pkt = NxpProtocol.padReport(bytes)
         let kr = IOHIDDeviceSetReport(device, kIOHIDReportTypeFeature, 0, pkt, 64)
         if kr == kIOReturnSuccess {
             return true
         }
-        let krOut = IOHIDDeviceSetReport(device, kIOHIDReportTypeOutput, 0, pkt, 64)
-        return krOut == kIOReturnSuccess
+        return IOHIDDeviceSetReport(device, kIOHIDReportTypeOutput, 0, pkt, 64) == kIOReturnSuccess
     }
 
-    nonisolated private static func getOpStatus(
-        dev: IOHIDDevice
-    ) -> (st: UInt8, err: UInt8) {
-        _ = sendReport([0x0E, 0x17, 0x0D, 0x00], to: dev)
-        usleep(15000) // 15ms settle time for MCU USB FIFO
+    nonisolated private static func queryReport(
+        _ request: [UInt8],
+        from device: IOHIDDevice,
+        settleUs: useconds_t = 12000
+    ) -> [UInt8]? {
+        guard sendReport(request, to: device) else { return nil }
+        usleep(settleUs)
         var resp = [UInt8](repeating: 0, count: 64)
         var len = 64
-        let kr = IOHIDDeviceGetReport(dev, kIOHIDReportTypeFeature, 0, &resp, &len)
-        if kr == kIOReturnSuccess {
-            return (resp[4], resp[5])
+        let kr = IOHIDDeviceGetReport(device, kIOHIDReportTypeFeature, 0, &resp, &len)
+        guard kr == kIOReturnSuccess else { return nil }
+        return resp
+    }
+
+    nonisolated private static func pollOperationStatus(
+        dev: IOHIDDevice,
+        timeoutMs: Int = 4000
+    ) -> (st: UInt8, err: UInt8) {
+        usleep(20000)
+        let start = Date()
+        while Date().timeIntervalSince(start) * 1000.0 < Double(timeoutMs) {
+            if let resp = queryReport(NxpProtocol.operationStatusRequestPacket(), from: dev, settleUs: 10000) {
+                let st = resp[4]
+                let err = resp[5]
+                if st != 0x01 && st != 0xFE {
+                    return (st, err)
+                }
+            }
+            usleep(30000)
         }
         return (0xFE, 0xFE)
     }
 
-    nonisolated private static func waitOp(
-        dev: IOHIDDevice,
-        timeoutMs: Int = 4000,
-        desc: String = ""
-    ) -> (st: UInt8, err: UInt8) {
-        usleep(40000) // 40ms initial settle time
-        let start = Date()
-        while Date().timeIntervalSince(start) * 1000.0 < Double(timeoutMs) {
-            let (st, err) = getOpStatus(dev: dev)
-            // 0x01 = InProgress, 0xFE = USB bus settling / SPI flash busy
-            if st != 0x01 && st != 0xFE {
-                return (st, err)
-            }
-            usleep(40000) // 40ms polling interval
+    nonisolated private static func queryMaxBufferSize(dev: IOHIDDevice) -> Int {
+        guard let resp = queryReport(NxpProtocol.maxBufferSizeRequestPacket(), from: dev) else {
+            return 300
         }
-        return (0xFE, 0xFE)
+        return NxpProtocol.parseMaxBufferSize(resp)
+    }
+
+    nonisolated private static func queryProfileGuidList(dev: IOHIDDevice) -> [(guid: [UInt8], hwId: [UInt8])] {
+        guard let resp = queryReport(NxpProtocol.profileGuidListRequestPacket(), from: dev) else {
+            return []
+        }
+        return NxpProtocol.parseProfileGuidList(resp)
     }
 
     nonisolated private static func closeFile(dev: IOHIDDevice) {
-        _ = sendReport([0x07, 0x17, 0x08, 0x00], to: dev)
-        _ = waitOp(dev: dev, timeoutMs: 3000, desc: "closeFile")
-        usleep(30000)
+        _ = sendReport(NxpProtocol.closeFilePacket(), to: dev)
+        _ = pollOperationStatus(dev: dev, timeoutMs: 3000)
     }
 
     @discardableResult
-    nonisolated private static func openFileForWrite(
-        name: String,
-        dev: IOHIDDevice,
-        timeoutMs: Int = 8000
-    ) -> Bool {
-        var openPkt = [UInt8](repeating: 0, count: 64)
-        openPkt[0] = 0x07; openPkt[1] = 0x17; openPkt[2] = 0x05; openPkt[3] = 0x00
-        let nameBytes = Array(name.utf8)
-        for i in 0..<nameBytes.count { openPkt[4 + i] = nameBytes[i] }
+    nonisolated private static func commitFlash(dev: IOHIDDevice) -> Bool {
+        guard sendReport(NxpProtocol.commitFlashPacket(), to: dev) else { return false }
+        let res = pollOperationStatus(dev: dev, timeoutMs: 6000)
+        return res.st == 0x00 || res.st == 0x04
+    }
 
-        let start = Date()
-        while Date().timeIntervalSince(start) * 1000.0 < Double(timeoutMs) {
-            let ok = sendReport(openPkt, to: dev)
-            if !ok {
-                usleep(200000)
-                continue
-            }
-            let res = waitOp(dev: dev, timeoutMs: 3500, desc: "openWrite \(name)")
+    @discardableResult
+    nonisolated private static func commitProfileInfo(
+        slot0Based: UInt8,
+        guid: [UInt8],
+        hwId: [UInt8],
+        dev: IOHIDDevice
+    ) -> Bool {
+        let pkt = NxpProtocol.commitProfileInfoPacket(slot0Based: slot0Based, guid: guid, hwId: hwId)
+        for _ in 1...5 {
+            guard sendReport(pkt, to: dev) else { return false }
+            let res = pollOperationStatus(dev: dev, timeoutMs: 3000)
             if res.st == 0x00 || res.st == 0x04 {
                 return true
             }
-            if res.st == 0x03 { // FileAlreadyOpened -> close and retry
-                closeFile(dev: dev)
-            } else if res.st == 0x0C || res.st == 0x0D { // Flash busy
-                usleep(500000) // Wait 500ms for flash erase/write cycle
+            if res.st == 0x0C {
+                _ = commitFlash(dev: dev)
             } else {
-                usleep(200000)
+                usleep(150000)
             }
         }
         return false
     }
 
-    @discardableResult
+    nonisolated private static func openFileForWrite(
+        name: String,
+        dev: IOHIDDevice,
+        timeoutMs: Int = 8000
+    ) -> Bool {
+        let openPkt = NxpProtocol.openWritePacket(filename: name)
+        let start = Date()
+        while Date().timeIntervalSince(start) * 1000.0 < Double(timeoutMs) {
+            guard sendReport(openPkt, to: dev) else {
+                usleep(150000)
+                continue
+            }
+            let res = pollOperationStatus(dev: dev, timeoutMs: 3500)
+            if res.st == 0x00 || res.st == 0x04 {
+                return true
+            }
+            if res.st == 0x03 {
+                closeFile(dev: dev)
+            } else if res.st == 0x0C || res.st == 0x0D {
+                usleep(300000)
+            } else {
+                usleep(150000)
+            }
+        }
+        return false
+    }
+
     nonisolated private static func writeFile(
         name: String,
         data: [UInt8],
+        maxBufferSize: Int,
         dev: IOHIDDevice
     ) -> Bool {
-        guard openFileForWrite(name: name, dev: dev) else {
-            return false
-        }
+        guard openFileForWrite(name: name, dev: dev) else { return false }
+        let chunkLimit = max(60, min(1024, maxBufferSize))
         var offset = 0
         while offset < data.count {
-            let batchLen = min(300, data.count - offset)
-            let batch = Array(data[offset..<(offset + batchLen)])
+            let batchLen = min(chunkLimit, data.count - offset)
+            let batch = data[offset..<(offset + batchLen)]
             let pkts = (batchLen + 59) / 60
             for p in 1...pkts {
-                let s = (p - 1) * 60
-                let e = min(s + 60, batchLen)
-                let chunk = Array(batch[s..<e])
-                var pkt = [UInt8](repeating: 0, count: 64)
-                pkt[0] = 0x7F; pkt[1] = UInt8(p); pkt[2] = UInt8(chunk.count); pkt[3] = 0x00
-                for i in 0..<chunk.count { pkt[4 + i] = chunk[i] }
-                let ok = sendReport(pkt, to: dev)
-                if !ok {
+                let s = offset + (p - 1) * 60
+                let e = min(s + 60, offset + batchLen)
+                let pkt = NxpProtocol.writeBufferPacket(packetIndex1Based: UInt8(p), payload: batch[s..<e])
+                guard sendReport(pkt, to: dev) else {
                     closeFile(dev: dev)
                     return false
                 }
-                usleep(12000) // 12ms quiet delay between chunk packets
+                usleep(2000)
             }
-            // Flush batch to MCU buffer: 0x09 commits the 300-byte SRAM buffer into file stream
-            let okFlush = sendReport([0x07, 0x17, 0x09, 0x00], to: dev)
-            if !okFlush {
+
+            var flushed = false
+            for _ in 0..<3 {
+                guard sendReport(NxpProtocol.flushWriteChunkPacket(), to: dev) else {
+                    closeFile(dev: dev)
+                    return false
+                }
+                let res = pollOperationStatus(dev: dev, timeoutMs: 2500)
+                if res.st == 0x00 || res.st == 0x04 {
+                    flushed = true
+                    break
+                }
+                usleep(100000)
+            }
+            guard flushed else {
                 closeFile(dev: dev)
                 return false
             }
-            usleep(25000) // 25ms settle time for SRAM commit
             offset += batchLen
         }
         closeFile(dev: dev)
-        // If this was the large RGB buffer (lght_00.r), give SPI Flash 800ms to commit the 1024 bytes
-        if data.count >= 500 {
-            usleep(800000) // 800ms settle for SPI Flash
-        } else {
-            usleep(50000)  // 50ms settle for small files
-        }
         return true
     }
 
-    // MARK: - Device Protocol Handshake (Volatile Live Preview)
+    nonisolated private static func readFile(
+        name: String,
+        maxBufferSize: Int,
+        dev: IOHIDDevice
+    ) -> [UInt8]? {
+        guard sendReport(NxpProtocol.openReadPacket(filename: name), to: dev) else { return nil }
+        let openRes = pollOperationStatus(dev: dev, timeoutMs: 2000)
+        guard openRes.st == 0x00 || openRes.st == 0x04 else {
+            closeFile(dev: dev)
+            return nil
+        }
 
-    private func initializeDeviceIfNeeded() {
-        guard let device = connectedDevice, !isInitialized else { return }
-        isInitialized = true
+        guard let sizeResp = queryReport(NxpProtocol.currentFileSizeRequestPacket(), from: dev),
+              let totalSize = NxpProtocol.parseCurrentFileSize(sizeResp) else {
+            closeFile(dev: dev)
+            return nil
+        }
 
-        // 1. SpecialFunctionControl: Software control mode
-        Self.sendReport([0x07, 0x04, 0x02, 0x00], to: device)
+        let chunkLimit = max(60, min(1024, maxBufferSize))
+        var output: [UInt8] = []
+        output.reserveCapacity(totalSize)
 
-        // 2. LightingControl: mode software 0x02, brightness 0x03 (MAX)
-        var lc = [UInt8](repeating: 0, count: 64)
-        lc[0] = 0x07; lc[1] = 0x05; lc[2] = 0x02; lc[3] = 0x00; lc[4] = 0x03
-        Self.sendReport(lc, to: device)
+        while output.count < totalSize {
+            guard sendReport(NxpProtocol.loadReadChunkPacket(), to: dev) else {
+                closeFile(dev: dev)
+                return nil
+            }
+            let loadRes = pollOperationStatus(dev: dev, timeoutMs: 2500)
+            guard loadRes.st == 0x00 || loadRes.st == 0x04 else {
+                closeFile(dev: dev)
+                return nil
+            }
 
-        // 3. SetupLightingControl
-        var s1 = [UInt8](repeating: 0, count: 64)
-        s1[0] = 0x07; s1[1] = 0x05; s1[2] = 0x08; s1[3] = 0x00; s1[4] = 0x01
-        Self.sendReport(s1, to: device)
+            let remaining = totalSize - output.count
+            let batchLen = min(chunkLimit, remaining)
+            let pkts = (batchLen + 59) / 60
+            var batchRead = 0
+            for p in 1...pkts {
+                let pktLen = min(60, batchLen - batchRead)
+                guard let bufResp = queryReport(
+                    NxpProtocol.readBufferPacket(packetIndex1Based: UInt8(p), length: UInt8(pktLen)),
+                    from: dev,
+                    settleUs: 4000
+                ) else {
+                    closeFile(dev: dev)
+                    return nil
+                }
+                output.append(contentsOf: bufResp[4..<(4 + pktLen)])
+                batchRead += pktLen
+            }
+        }
 
-        usleep(15000)
+        closeFile(dev: dev)
+        return output
     }
 
-    // MARK: - Volatile Real-Time Streaming (Zero EEPROM Wear)
+    // MARK: - Flash Readback (On Connect / Sync)
 
-    public func applyLiveColor(_ color: Color) {
-        guard let device = connectedDevice, !isWriting else { return }
+    public func syncFromKeyboard() {
+        guard let device = connectedDevice, !isBusy else { return }
+        isBusy = true
+        operationProgress = 0.05
+        statusMessage = "Reading device info & onboard slots..."
 
+        let currentCache = self.slots
+        let targetActiveSlot = self.activeSlot
+
+        hardwareQueue.async { [weak self] in
+            // Always keep WinLock disabled on macOS
+            _ = Self.sendReport(NxpProtocol.winLockDisabledPacket(), to: device)
+
+            let infoResp = Self.queryReport(NxpProtocol.deviceInfoRequestPacket(), from: device)
+            let parsedInfo = infoResp.flatMap { NxpProtocol.parseDeviceInfo($0) }
+
+            let maxBuf = Self.queryMaxBufferSize(dev: device)
+            let guidList = Self.queryProfileGuidList(dev: device)
+
+            var syncedSlots = currentCache
+            var loadedCount = 0
+
+            for slotNum in 1...3 {
+                let slotIdx = UInt8(slotNum - 1)
+                _ = Self.sendReport(NxpProtocol.setCurrentProfilePacket(slot0Based: slotIdx), to: device)
+                usleep(40000)
+
+                var slotFiles: [String: [UInt8]] = [:]
+                if let profileI = Self.readFile(name: "PROFILE.I", maxBufferSize: maxBuf, dev: device) {
+                    slotFiles["PROFILE.I"] = profileI
+                }
+                if let cntData = Self.readFile(name: "lghtcnt.cnt", maxBufferSize: maxBuf, dev: device) {
+                    slotFiles["lghtcnt.cnt"] = cntData
+                    let count = cntData.count >= 4 ? max(1, min(8, Int(cntData[0]))) : 1
+                    for layer in 0..<count {
+                        let prefix = String(format: "lght_%02d", layer)
+                        if let d = Self.readFile(name: "\(prefix).d", maxBufferSize: maxBuf, dev: device) {
+                            slotFiles["\(prefix).d"] = d
+                        }
+                        if let k = Self.readFile(name: "\(prefix).k", maxBufferSize: maxBuf, dev: device) {
+                            slotFiles["\(prefix).k"] = k
+                        }
+                        if let r = Self.readFile(name: "\(prefix).r", maxBufferSize: maxBuf, dev: device) {
+                            slotFiles["\(prefix).r"] = r
+                        }
+                    }
+                }
+
+                let cached = syncedSlots[slotNum] ?? HardwareSlotProfile.defaultSlot(slotNum, primaryColor: .aperolOrange)
+                let parsedI = slotFiles["PROFILE.I"].flatMap { NxpProtocol.parseProfileI($0) }
+                let parsedLighting = NxpProtocol.parseLightingFiles(slotFiles, fallbackPrimary: cached.lighting.primaryColor)
+
+                if parsedI != nil || parsedLighting != nil {
+                    loadedCount += 1
+                    let guidEntry = guidList.count >= slotNum ? guidList[slotNum - 1] : nil
+                    syncedSlots[slotNum] = HardwareSlotProfile(
+                        slot: slotNum,
+                        name: (parsedI?.name.isEmpty == false ? parsedI?.name : cached.name),
+                        guid: parsedI?.guid ?? guidEntry?.guid ?? cached.guid,
+                        hwId: parsedI?.hwId ?? guidEntry?.hwId ?? cached.hwId,
+                        lighting: parsedLighting ?? cached.lighting,
+                        topButtons: parsedI?.topButtons ?? cached.topButtons,
+                        loadedFromKeyboard: true
+                    )
+                } else if guidList.count >= slotNum {
+                    var copy = cached
+                    copy.guid = HardwareSlotProfile.normalizedGuid(guidList[slotNum - 1].guid, slot: slotNum)
+                    copy.hwId = HardwareSlotProfile.normalizedHwId(guidList[slotNum - 1].hwId, slot: slotNum)
+                    syncedSlots[slotNum] = copy
+                }
+
+                let prog = 0.25 + Double(slotNum) * 0.23
+                Task { @MainActor [weak self] in
+                    self?.operationProgress = prog
+                    self?.statusMessage = "Read onboard slot \(slotNum) of 3..."
+                }
+            }
+
+            // Restore selected slot in standalone hardware mode without touching current display
+            _ = Self.sendReport(NxpProtocol.setCurrentProfilePacket(slot0Based: UInt8(targetActiveSlot - 1)), to: device)
+            _ = Self.sendReport(NxpProtocol.operatingModePacket(software: false), to: device)
+            _ = Self.sendReport(NxpProtocol.winLockDisabledPacket(), to: device)
+
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let parsedInfo {
+                    self.deviceInfo = parsedInfo
+                    self.pollingRate = parsedInfo.pollingRate
+                }
+                self.slots = syncedSlots
+                self.isBusy = false
+                self.operationProgress = 0.0
+                self.isStreaming = false
+                self.isSoftwareInitialized = false
+                self.lastSentPlanar = nil
+                if loadedCount > 0 {
+                    let fw = parsedInfo.map { "FW \($0.firmwareVersionString) · " } ?? ""
+                    self.statusMessage = "\(fw)Synced \(loadedCount)/3 onboard slots"
+                } else {
+                    self.statusMessage = "Connected: \(self.deviceName) (ready)"
+                }
+            }
+        }
+    }
+
+    // MARK: - Live Software Preview (Zero Flash Wear, Dirty-Channel Diffing)
+
+    private func initializeSoftwareModeIfNeeded(device: IOHIDDevice) {
+        guard !isSoftwareInitialized else { return }
+        isSoftwareInitialized = true
+        _ = Self.sendReport(NxpProtocol.operatingModePacket(software: true), to: device)
+        _ = Self.sendReport(NxpProtocol.hardwareBrightnessPacket(hardwareBrightness), to: device)
+        _ = Self.sendReport(NxpProtocol.setupSoftwareLightingPacket(), to: device)
+        _ = Self.sendReport(NxpProtocol.winLockDisabledPacket(), to: device)
+        usleep(12000)
+    }
+
+    public func previewCurrentSlotLive() {
+        guard let device = connectedDevice, !isBusy else { return }
         let now = Date()
-        guard now.timeIntervalSince(lastStreamTime) > 0.02 else { return }
+        guard now.timeIntervalSince(lastStreamTime) >= 0.02 else { return }
         lastStreamTime = now
 
-        initializeDeviceIfNeeded()
+        initializeSoftwareModeIfNeeded(device: device)
 
-        let nsColor = NSColor(color).usingColorSpace(.sRGB) ?? NSColor(color)
-        let r = UInt8(clamping: Int((nsColor.redComponent * brightness * 255.0).rounded()))
-        let g = UInt8(clamping: Int((nsColor.greenComponent * brightness * 255.0).rounded()))
-        let b = UInt8(clamping: Int((nsColor.blueComponent * brightness * 255.0).rounded()))
+        let profile = currentSlotProfile
+        let planar = NxpProtocol.buildLivePlanarBuffers(for: profile)
+        let packets = NxpProtocol.buildLiveStreamingPackets(
+            r: planar.r,
+            g: planar.g,
+            b: planar.b,
+            previous: lastSentPlanar
+        )
+        guard !packets.isEmpty else { return }
 
-        let (bR, bG, bB): (UInt8, UInt8, UInt8)
-        let (wR, wG, wB): (UInt8, UInt8, UInt8)
-        let (pR, pG, pB): (UInt8, UInt8, UInt8)
-
-        if isTopButtonsAutoSynced {
-            bR = r; bG = g; bB = b
-            wR = r; wG = g; wB = b
-            pR = r; pG = g; pB = b
-        } else {
-            let nsBright = NSColor(brightnessButtonColor).usingColorSpace(.sRGB) ?? NSColor(brightnessButtonColor)
-            bR = UInt8(clamping: Int((nsBright.redComponent * brightness * 255.0).rounded()))
-            bG = UInt8(clamping: Int((nsBright.greenComponent * brightness * 255.0).rounded()))
-            bB = UInt8(clamping: Int((nsBright.blueComponent * brightness * 255.0).rounded()))
-
-            let nsWinLock = NSColor(winLockUnlockedColor).usingColorSpace(.sRGB) ?? NSColor(winLockUnlockedColor)
-            wR = UInt8(clamping: Int((nsWinLock.redComponent * brightness * 255.0).rounded()))
-            wG = UInt8(clamping: Int((nsWinLock.greenComponent * brightness * 255.0).rounded()))
-            wB = UInt8(clamping: Int((nsWinLock.blueComponent * brightness * 255.0).rounded()))
-
-            let nsProf = NSColor(profileButtonColor).usingColorSpace(.sRGB) ?? NSColor(profileButtonColor)
-            pR = UInt8(clamping: Int((nsProf.redComponent * brightness * 255.0).rounded()))
-            pG = UInt8(clamping: Int((nsProf.greenComponent * brightness * 255.0).rounded()))
-            pB = UInt8(clamping: Int((nsProf.blueComponent * brightness * 255.0).rounded()))
+        for pkt in packets {
+            Self.sendReport(pkt, to: device)
+            usleep(1000) // K70 MK.2 manifest LightingBufferWriteDelay = 1 ms
         }
-
-        // K70 MK.2 hardware LED scancode map:
-        // Position 8 = WinLock Button (KEY_EN_WINDOWS_LOCK)
-        // Position 125 = Profile Switch Button (KEY_EN_PROFILE)
-        // Position 137 = Brightness Button (KEY_EN_BRIGHTNESS)
-        // Note: Position 16 is '<' (ISO backslash) and Position 114 is ',' (ISO hash) -> they remain mainVal!
-        func streamChannel(mainVal: UInt8, bVal: UInt8, wVal: UInt8, pVal: UInt8, channel: UInt8, finishVal: UInt8) {
-            var channelBuf = [UInt8](repeating: mainVal, count: 168)
-            channelBuf[8] = wVal     // WinLock Button
-            channelBuf[125] = pVal   // Profile Switch Button
-            channelBuf[137] = bVal   // Brightness Button
-
-            var p1 = [UInt8](repeating: 0, count: 64)
-            p1[0] = 0x7F; p1[1] = 0x01; p1[2] = 60; p1[3] = 0x00
-            for k in 0..<60 { p1[4 + k] = channelBuf[k] }
-            Self.sendReport(p1, to: device)
-
-            var p2 = [UInt8](repeating: 0, count: 64)
-            p2[0] = 0x7F; p2[1] = 0x02; p2[2] = 60; p2[3] = 0x00
-            for k in 0..<60 { p2[4 + k] = channelBuf[60 + k] }
-            Self.sendReport(p2, to: device)
-
-            var p3 = [UInt8](repeating: 0, count: 64)
-            p3[0] = 0x7F; p3[1] = 0x03; p3[2] = 48; p3[3] = 0x00
-            for k in 0..<48 { p3[4 + k] = channelBuf[120 + k] }
-            Self.sendReport(p3, to: device)
-
-            var sub = [UInt8](repeating: 0, count: 64)
-            sub[0] = 0x07; sub[1] = 0x28; sub[2] = channel; sub[3] = 0x03; sub[4] = finishVal
-            Self.sendReport(sub, to: device)
-        }
-
-        streamChannel(mainVal: r, bVal: bR, wVal: wR, pVal: pR, channel: 1, finishVal: 1)
-        streamChannel(mainVal: g, bVal: bG, wVal: wG, pVal: pG, channel: 2, finishVal: 1)
-        streamChannel(mainVal: b, bVal: bB, wVal: wB, pVal: pB, channel: 3, finishVal: 2)
-
+        lastSentPlanar = planar
         isStreaming = true
-        statusMessage = "Live Preview: \(currentHexColor)"
+        statusMessage = profile.lighting.isPerKeyCustom
+            ? "Live Preview: Per-Key Custom"
+            : "Live Preview: \(profile.lighting.primaryColor.hexString)"
     }
 
     public func releaseToHardwareMode() {
-        zoneWorkItem?.cancel()
-        guard let device = connectedDevice, isStreaming else { return }
-        Self.sendReport([0x07, 0x04, 0x01, 0x00], to: device)
-        Self.sendReport([0x07, 0x05, 0x01, 0x00, 0x03], to: device)
+        guard let device = connectedDevice else { return }
+        lastSentPlanar = nil
+        isSoftwareInitialized = false
         isStreaming = false
-        isInitialized = false
-        statusMessage = "Keyboard active in standalone hardware mode"
+        let slotIdx = UInt8(max(0, min(2, activeSlot - 1)))
+        _ = Self.sendReport(NxpProtocol.setCurrentProfilePacket(slot0Based: slotIdx), to: device)
+        _ = Self.sendReport(NxpProtocol.operatingModePacket(software: false), to: device)
+        _ = Self.sendReport(NxpProtocol.hardwareBrightnessPacket(hardwareBrightness), to: device)
+        _ = Self.sendReport(NxpProtocol.winLockDisabledPacket(), to: device)
+        statusMessage = "Keyboard running in standalone hardware mode (Slot \(activeSlot))"
     }
 
-    public func switchToHardwareSlot(_ slot: Int) {
-        guard let device = connectedDevice, !isWriting else { return }
-        selectedSlot = slot
-        if let slotCol = slotProfiles[slot] {
-            selectedColor = slotCol.color
-            if isTopButtonsAutoSynced {
-                syncTopButtonsToActiveColor(slotCol.color)
-            }
-        }
-        let slotIdx = UInt8(max(0, min(2, slot - 1)))
+    // MARK: - Single-Slot Switch & Flash Operations
+
+    public func switchToSlot(_ slot: Int) {
+        let clamped = max(1, min(3, slot))
+        activeSlot = clamped
+        lastSentPlanar = nil
+
+        guard let device = connectedDevice, !isBusy else { return }
+        let slotIdx = UInt8(clamped - 1)
+        let brightnessSnapshot = hardwareBrightness
 
         hardwareQueue.async { [weak self] in
-            guard let self else { return }
-            // 1. Enter software mode
-            Self.sendReport([0x07, 0x04, 0x02, 0x00], to: device)
-            Self.sendReport([0x07, 0x05, 0x02, 0x00, 0x03], to: device)
-            usleep(50000)
-
-            // 2. Select slot directory & commit
-            Self.sendReport([0x07, 0x17, 0x0C, slotIdx], to: device)
-            usleep(100000)
-            Self.sendReport([0x07, 0x17, 0x0E, 0x00], to: device)
-            sleep(1)
-
-            // 3. Return to hardware mode
-            Self.sendReport([0x07, 0x04, 0x01, 0x00], to: device)
-            Self.sendReport([0x07, 0x05, 0x01, 0x00, 0x03], to: device)
-            usleep(50000)
+            _ = Self.sendReport(NxpProtocol.setCurrentProfilePacket(slot0Based: slotIdx), to: device)
+            _ = Self.sendReport(NxpProtocol.operatingModePacket(software: false), to: device)
+            _ = Self.sendReport(NxpProtocol.hardwareBrightnessPacket(brightnessSnapshot), to: device)
+            _ = Self.sendReport(NxpProtocol.winLockDisabledPacket(), to: device)
 
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isStreaming = false
-                self.isInitialized = false
-                self.statusMessage = "Switched to Hardware Profile \(slot)"
+                self.isSoftwareInitialized = false
+                self.statusMessage = "Active Hardware Slot \(clamped): \(self.currentSlotProfile.name)"
                 NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .default)
             }
         }
     }
 
-    // MARK: - Hardware Flash (Complete 7-File NXP Hardware Profile Package per Slot)
-
-    public func flashColorToHardware(slot: Int? = nil, completion: (@MainActor () -> Void)? = nil) {
-        let targetSlot = slot ?? selectedSlot
-        let nsColor = NSColor(selectedColor).usingColorSpace(.sRGB) ?? NSColor(selectedColor)
-        let r = UInt8(clamping: Int((nsColor.redComponent * brightness * 255.0).rounded()))
-        let g = UInt8(clamping: Int((nsColor.greenComponent * brightness * 255.0).rounded()))
-        let b = UInt8(clamping: Int((nsColor.blueComponent * brightness * 255.0).rounded()))
-
-        slotProfiles[targetSlot] = HardwareSlotColor(r: r, g: g, b: b)
-        saveSlotProfiles()
-
-        flashAllProfilesToHardware(targetSlot: targetSlot, completion: completion)
-    }
-
-    /// Writes all 3 hardware profiles (Slot 1, Slot 2, Slot 3) to onboard SPI NOR flash
-    /// using the proven reliable K70HardwareProfileBurner sequence.
-    public func flashAllProfilesToHardware(targetSlot: Int? = nil, completion: (@MainActor () -> Void)? = nil) {
+    /// Writes ONLY the active hardware slot to onboard SPI flash and commits via real status polling.
+    public func saveActiveSlotToFlash(thenQuit: Bool = false) {
         guard let device = connectedDevice else {
-            statusMessage = "Device Not Found"
+            statusMessage = "Keyboard not connected"
             return
         }
-        guard !isWriting else { return }
+        guard !isBusy else { return }
 
-        let activeTarget = targetSlot ?? selectedSlot
-        isWriting = true
-        statusMessage = "Flashing hardware profiles to onboard flash memory..."
+        isBusy = true
+        operationProgress = 0.05
+        let targetSlot = activeSlot
+        var profileSnapshot = currentSlotProfile
+        profileSnapshot.slot = targetSlot
+        let brightnessSnapshot = hardwareBrightness
 
-        let profilesSnapshot = self.slotProfiles
-        let winLockDisabledSnapshot = self.isWinLockDisabled
+        statusMessage = "Writing Slot \(targetSlot) (\(profileSnapshot.name))..."
+
+        let onProgress: @Sendable (Double, String) -> Void = { [weak self] prog, msg in
+            Task { @MainActor [weak self] in
+                self?.operationProgress = prog
+                self?.statusMessage = msg
+            }
+        }
 
         hardwareQueue.async { [weak self] in
-            // 1. Enter Software Mode
-            Self.sendReport([0x07, 0x04, 0x02, 0x00], to: device)
-            Self.sendReport([0x07, 0x05, 0x02, 0x00, 0x03], to: device)
-            usleep(50000)
+            let success = Self.programSingleSlot(profileSnapshot, brightness: brightnessSnapshot, dev: device, progress: onProgress)
 
-            for s in 0...2 {
-                let slotNum = s + 1
-                let col = profilesSnapshot[slotNum] ?? HardwareSlotColor(r: 255, g: 0, b: 0)
-
-                Task { @MainActor [weak self] in
-                    self?.statusMessage = "Programming Slot \(slotNum) of 3 (R:\(col.r), G:\(col.g), B:\(col.b))..."
-                }
-
-                // Step A: Register Profile Info (0x15)
-                let guid: [UInt8] = [
-                    0xC0, 0x85, 0xA1, 0x01,
-                    0x4A, 0x70, 0x4B, 0x70,
-                    0x80, UInt8(slotNum), 0x00, 0x00,
-                    0x00, 0x00, 0x00, UInt8(slotNum)
-                ]
-                let hwId: [UInt8] = [UInt8(slotNum), 0x00, 0x00]
-
-                var infoPkt = [UInt8](repeating: 0, count: 64)
-                infoPkt[0] = 0x07; infoPkt[1] = 0x15; infoPkt[2] = UInt8(s); infoPkt[3] = 0x00
-                for i in 0..<16 { infoPkt[4 + i] = guid[i] }
-                infoPkt[20] = hwId[0]; infoPkt[21] = hwId[1]; infoPkt[22] = hwId[2]; infoPkt[23] = 0x01
-
-                var infoRegistered = false
-                for _ in 1...5 {
-                    let ok = Self.sendReport(infoPkt, to: device)
-                    if !ok { break }
-                    let infoSt = Self.waitOp(dev: device, timeoutMs: 3000, desc: "commitProfileInfo \(slotNum)")
-                    if infoSt.st == 0x00 {
-                        infoRegistered = true
-                        break
-                    } else if infoSt.st == 0x0C || infoSt.st == 0x0D {
-                        sleep(2)
-                    } else {
-                        usleep(200000)
-                    }
-                }
-
-                guard infoRegistered else {
-                    Task { @MainActor [weak self] in
-                        self?.isWriting = false
-                        self?.statusMessage = "❌ Flash Error: Slot \(slotNum) profile info failed"
-                    }
-                    return
-                }
-
-                // Step B: Set Current Profile Slot Directory (0x0C)
-                let okSlot = Self.sendReport([0x07, 0x17, 0x0C, UInt8(s)], to: device)
-                guard okSlot else {
-                    Task { @MainActor [weak self] in
-                        self?.isWriting = false
-                        self?.statusMessage = "❌ Flash Error: Slot \(slotNum) directory failed"
-                    }
-                    return
-                }
-                usleep(150000) // 150ms settle for slot directory pointer
-
-                // Step C: Build 7 Profile Files
-                // 1. PROFILE.DAT
-                let profileDat: [UInt8] = [0x50, winLockDisabledSnapshot ? 0x00 : 0x02, 0x00, 0x00]
-
-                // 2. PROFILE.I (268 bytes): Every profile slot burns its own true uniform color to all top buttons!
-                var profileI = [UInt8](repeating: 0, count: 268)
-                profileI[0] = 0x49; profileI[1] = 0x00
-                for i in 0..<16 { profileI[2 + i] = guid[i] }
-                profileI[18] = hwId[0]; profileI[19] = hwId[1]; profileI[20] = hwId[2]; profileI[21] = 0x00
-                if let nameData = "Profile \(slotNum)".data(using: .utf16LittleEndian) {
-                    nameData.copyBytes(to: &profileI[22], count: min(nameData.count, 230))
-                }
-                profileI[252] = 0x00
-
-                // Identical to K70HardwareProfileBurner: Top buttons match each profile's authentic color!
-                profileI[253] = col.r; profileI[254] = col.g; profileI[255] = col.b // Profile Button RGB
-                profileI[256] = col.r; profileI[257] = col.g; profileI[258] = col.b // Brightness Button RGB
-                profileI[259] = col.r; profileI[260] = col.g; profileI[261] = col.b // WinLock Locked RGB
-                profileI[262] = col.r; profileI[263] = col.g; profileI[264] = col.b // WinLock Unlocked RGB
-                profileI[265] = 0xFF // SidelightingControl enabled
-
-                // 3. PROFILE.MAP
-                let profileMap: [UInt8] = [0x41, 0x00, 0x00, 0x00]
-
-                // 4. lght_00.d
-                var lghtD = [UInt8](repeating: 0, count: 37)
-                lghtD[0] = 0x07
-                lghtD[18] = 0x01
-
-                // 5. lght_00.k
-                var lghtK = [UInt8](repeating: 0, count: 160)
-                lghtK[0] = 0x9C
-                for k in 0..<156 { lghtK[4 + k] = UInt8(k) }
-
-                // 6. lght_00.r (1024 bytes allocated)
-                var lghtR = [UInt8](repeating: 0, count: 1024)
-                for k in 0..<156 {
-                    let base = k * 4
-                    lghtR[base]     = col.r
-                    lghtR[base + 1] = col.g
-                    lghtR[base + 2] = col.b
-                    lghtR[base + 3] = 0xFF
-                }
-
-                // 7. lghtcnt.cnt
-                let lghtCnt: [UInt8] = [0x01, 0x00, 0x00, 0x00]
-
-                let files: [(String, [UInt8])] = [
-                    ("PROFILE.DAT", profileDat),
-                    ("PROFILE.I", profileI),
-                    ("PROFILE.MAP", profileMap),
-                    ("lght_00.d", lghtD),
-                    ("lght_00.k", lghtK),
-                    ("lght_00.r", lghtR),
-                    ("lghtcnt.cnt", lghtCnt)
-                ]
-
-                var writeSuccess = true
-                for (fname, bytes) in files {
-                    if !Self.writeFile(name: fname, data: bytes, dev: device) {
-                        writeSuccess = false
-                        break
-                    }
-                }
-
-                guard writeSuccess else {
-                    Task { @MainActor [weak self] in
-                        self?.isWriting = false
-                        self?.statusMessage = "❌ Flash Error: Slot \(slotNum) write failed"
-                    }
-                    return
-                }
-
-                // Step D: Commit Profile Changes to physical SPI NOR Flash (0x0E)
-                let okCommit = Self.sendReport([0x07, 0x17, 0x0E, 0x00], to: device)
-                guard okCommit else {
-                    Task { @MainActor [weak self] in
-                        self?.isWriting = false
-                        self?.statusMessage = "❌ Flash Error: Slot \(slotNum) commit failed"
-                    }
-                    return
-                }
-                Task { @MainActor [weak self] in
-                    self?.statusMessage = "Slot \(slotNum) saved! SPI Flash settling (5s)..."
-                }
-                sleep(5)
+            if success {
+                _ = Self.sendReport(NxpProtocol.setCurrentProfilePacket(slot0Based: UInt8(targetSlot - 1)), to: device)
+                _ = Self.sendReport(NxpProtocol.operatingModePacket(software: false), to: device)
+                _ = Self.sendReport(NxpProtocol.hardwareBrightnessPacket(brightnessSnapshot), to: device)
+                _ = Self.sendReport(NxpProtocol.winLockDisabledPacket(), to: device)
             }
-
-            // Step 4: Set active slot
-            let targetSlotIdx = UInt8(max(0, min(2, activeTarget - 1)))
-            _ = Self.sendReport([0x07, 0x17, 0x0C, targetSlotIdx], to: device)
-            usleep(100000)
-            _ = Self.sendReport([0x07, 0x17, 0x0E, 0x00], to: device)
-            sleep(2)
-
-            // Step 5: Apply WinLock physical key action
-            _ = Self.sendReport([0x07, 0x48, winLockDisabledSnapshot ? 0x00 : 0x80, 0x00], to: device)
-            usleep(50000)
-
-            // Step 6: Return keyboard to standalone Hardware Mode
-            _ = Self.sendReport([0x07, 0x04, 0x01, 0x00], to: device)
-            _ = Self.sendReport([0x07, 0x05, 0x01, 0x00, 0x03], to: device)
-            usleep(50000)
 
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.isBusy = false
+                self.operationProgress = 0.0
                 self.isStreaming = false
-                self.isInitialized = false
-                for s in 1...3 { self.markSlotSaved(s) }
-                self.isWriting = false
-                self.statusMessage = "✓ Written to Hardware Memory (All 3 Profiles & Top Buttons)"
+                self.isSoftwareInitialized = false
+                self.lastSentPlanar = nil
+
+                if success {
+                    var updated = profileSnapshot
+                    updated.loadedFromKeyboard = true
+                    self.slots[targetSlot] = updated
+                    self.statusMessage = "✓ Saved Slot \(targetSlot) (\(updated.name)) to flash"
+                    NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .default)
+                    if thenQuit {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                            NSApplication.shared.terminate(nil)
+                        }
+                    }
+                } else {
+                    self.statusMessage = "✗ Flash failed on Slot \(targetSlot)"
+                }
+            }
+        }
+    }
+
+    /// Maintenance action: cleanly formats and writes all 3 onboard hardware slots sequentially.
+    public func rebuildAllThreeSlots() {
+        guard let device = connectedDevice, !isBusy else { return }
+
+        isBusy = true
+        operationProgress = 0.02
+        let snapshot = slots
+        let targetSlot = activeSlot
+        let brightnessSnapshot = hardwareBrightness
+
+        statusMessage = "Rebuilding all 3 onboard slots..."
+
+        let onProgress: @Sendable (Double, String) -> Void = { [weak self] overall, text in
+            Task { @MainActor [weak self] in
+                self?.operationProgress = overall
+                self?.statusMessage = text
+            }
+        }
+
+        hardwareQueue.async { [weak self] in
+            var allOk = true
+            for s in 1...3 {
+                var prof = snapshot[s] ?? HardwareSlotProfile.defaultSlot(s, primaryColor: .aperolOrange)
+                prof.slot = s
+                let ok = Self.programSingleSlot(prof, brightness: brightnessSnapshot, dev: device) { localProg, msg in
+                    onProgress((Double(s - 1) + localProg) / 3.0, "Slot \(s)/3 · \(msg)")
+                }
+                if !ok {
+                    allOk = false
+                    break
+                }
+            }
+
+            if allOk {
+                _ = Self.sendReport(NxpProtocol.setCurrentProfilePacket(slot0Based: UInt8(targetSlot - 1)), to: device)
+                _ = Self.sendReport(NxpProtocol.operatingModePacket(software: false), to: device)
+                _ = Self.sendReport(NxpProtocol.hardwareBrightnessPacket(brightnessSnapshot), to: device)
+                _ = Self.sendReport(NxpProtocol.winLockDisabledPacket(), to: device)
+            }
+
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isBusy = false
+                self.operationProgress = 0.0
+                self.isStreaming = false
+                self.isSoftwareInitialized = false
+                self.lastSentPlanar = nil
+                self.statusMessage = allOk
+                    ? "✓ Rebuilt all 3 onboard slots successfully"
+                    : "✗ Failed while rebuilding slots"
                 NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .default)
-                completion?()
             }
         }
     }
 
-    /// Commits all 3 profiles to hardware memory and terminates the app only after flash completion (0 MB residual RAM).
-    public func flashAndQuit() {
-        flashColorToHardware(slot: selectedSlot) {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                NSApplication.shared.terminate(nil)
+    nonisolated private static func programSingleSlot(
+        _ profile: HardwareSlotProfile,
+        brightness: NxpHardwareBrightness,
+        dev: IOHIDDevice,
+        progress: @Sendable (Double, String) -> Void
+    ) -> Bool {
+        let slot0 = UInt8(max(0, min(2, profile.slot - 1)))
+
+        _ = sendReport(NxpProtocol.operatingModePacket(software: true), to: dev)
+        _ = sendReport(NxpProtocol.hardwareBrightnessPacket(brightness), to: dev)
+        _ = sendReport(NxpProtocol.winLockDisabledPacket(), to: dev)
+        usleep(25000)
+
+        let maxBuf = queryMaxBufferSize(dev: dev)
+        let guidList = queryProfileGuidList(dev: dev)
+
+        var resolvedProfile = profile
+        if guidList.count >= profile.slot {
+            let entry = guidList[profile.slot - 1]
+            if entry.guid.contains(where: { $0 != 0 }) {
+                resolvedProfile.guid = entry.guid
+            }
+            if entry.hwId.contains(where: { $0 != 0 }) {
+                resolvedProfile.hwId = entry.hwId
+            }
+        }
+
+        progress(0.12, "Registering slot metadata...")
+        guard commitProfileInfo(slot0Based: slot0, guid: resolvedProfile.guid, hwId: resolvedProfile.hwId, dev: dev) else {
+            return false
+        }
+
+        guard sendReport(NxpProtocol.setCurrentProfilePacket(slot0Based: slot0), to: dev) else {
+            return false
+        }
+        usleep(60000)
+
+        let files = NxpProtocol.buildProfileFiles(for: resolvedProfile)
+        for (idx, file) in files.enumerated() {
+            let pct = 0.2 + 0.65 * (Double(idx) / Double(max(1, files.count)))
+            progress(pct, "Writing \(file.name)...")
+            guard writeFile(name: file.name, data: file.data, maxBufferSize: maxBuf, dev: dev) else {
+                return false
+            }
+        }
+
+        progress(0.9, "Committing to SPI NOR flash...")
+        guard commitFlash(dev: dev) else {
+            return false
+        }
+        progress(1.0, "Done")
+        return true
+    }
+
+    // MARK: - Hardware Controls (Brightness, Polling Rate, Switch Indicator)
+
+    public func applyHardwareBrightness(_ level: NxpHardwareBrightness) {
+        hardwareBrightness = level
+        guard let device = connectedDevice, !isBusy else { return }
+        Self.sendReport(NxpProtocol.hardwareBrightnessPacket(level), to: device)
+        statusMessage = "Hardware Brightness: \(level.displayName)"
+    }
+
+    public func applyPollingRate(_ rate: NxpPollingRate) {
+        pollingRate = rate
+        guard let device = connectedDevice, !isBusy else { return }
+        hardwareQueue.async { [weak self] in
+            let ok = Self.sendReport(NxpProtocol.pollingRatePacket(rate), to: device)
+            Task { @MainActor [weak self] in
+                self?.statusMessage = ok
+                    ? "Polling rate set to \(rate.displayName) (USB may briefly reconnect)"
+                    : "Failed to set polling rate"
             }
         }
     }
 
-    public var currentHexColor: String {
-        let nsColor = NSColor(selectedColor).usingColorSpace(.sRGB) ?? NSColor(selectedColor)
-        let r = Int((nsColor.redComponent * 255.0).rounded())
-        let g = Int((nsColor.greenComponent * 255.0).rounded())
-        let b = Int((nsColor.blueComponent * 255.0).rounded())
-        return String(format: "#%02X%02X%02X", r, g, b)
+    public func triggerProfileSwitchIndicator() {
+        guard let device = connectedDevice, !isBusy else { return }
+        let color = profileSwitchIndicatorColor
+        let sec = UInt8(max(1, min(10, profileSwitchIndicatorSeconds)))
+        hardwareQueue.async { [weak self] in
+            let ok = Self.sendReport(NxpProtocol.profileSwitchIndicationPacket(color: color, durationSeconds: sec), to: device)
+            Task { @MainActor [weak self] in
+                self?.statusMessage = ok
+                    ? "Triggered \(sec)s switch flash (\(color.hexString))"
+                    : "Failed to trigger switch indicator"
+            }
+        }
     }
 }

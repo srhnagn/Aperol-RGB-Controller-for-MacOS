@@ -1,823 +1,935 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Aperol
 
+import AppKit
 import SwiftUI
 
-struct ContentView: View {
-    @ObservedObject private var service = AperolK70Service.shared
+private enum AperolTab: String, CaseIterable {
+    case lighting = "Lighting"
+    case topButtons = "Top Buttons"
+    case hardware = "Hardware"
+}
 
-    private let aperolOrange = Color(red: 242.0 / 255.0, green: 107.0 / 255.0, blue: 30.0 / 255.0) // #F26B1E
-    private let cardBackground = Color(red: 21.0 / 255.0, green: 23.0 / 255.0, blue: 27.0 / 255.0)
-    private let cardBorder = Color.white.opacity(0.065)
+@MainActor
+private final class AperolUIState: ObservableObject {
+    @Published var selectedTab: AperolTab = .lighting
+    @Published var brushRGB: RGBColor = .aperolOrange
+    @Published var hexInput: String = "#F26522"
+    @Published var slotNameDraft: String = "Slot 1"
+    @Published var showRebuildConfirmation: Bool = false
+    @Published var renamingPreset: ColorPreset? = nil
+    @Published var renameDraft: String = ""
+}
 
-    var body: some View {
-        ScrollView(.vertical, showsIndicators: false) {
-            VStack(spacing: 12) {
-                // MARK: - Header
-                headerView
+public struct ContentView: View {
+    @StateObject private var service = AperolK70Service.shared
+    @StateObject private var ui = AperolUIState()
 
-                // MARK: - Section 1: 3 Onboard Hardware Profiles
-                hardwareSlotsSection
+    public init() {}
 
-                // MARK: - Section 2: Color & Real-Time Adjuster
-                colorAdjusterSection
+    public var body: some View {
+        VStack(spacing: 0) {
+            topHeaderBar
+            slotIdentityRow
+                .padding(.horizontal, 18)
+                .padding(.top, 10)
 
-                // MARK: - Section 3: Top Hardware Buttons & Win-Lock
-                topButtonsSection
+            tabPicker
+                .padding(.horizontal, 18)
+                .padding(.top, 10)
 
-                // MARK: - Section 4: Preset Palettes
-                presetsSection
-
-                // MARK: - Status Toast
-                if let msg = service.statusMessage {
-                    statusBanner(msg: msg)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    switch ui.selectedTab {
+                    case .lighting:
+                        lightingTab
+                    case .topButtons:
+                        topButtonsTab
+                    case .hardware:
+                        hardwareTab
+                    }
                 }
-
-                // MARK: - Bottom Actions
-                bottomActionsView
+                .padding(18)
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 16)
+
+            Divider().overlay(Color.white.opacity(0.08))
+            footerActionBar
         }
-        .background(
-            LinearGradient(
-                colors: [
-                    Color(red: 16.0 / 255.0, green: 17.0 / 255.0, blue: 20.0 / 255.0),
-                    Color(red: 11.0 / 255.0, green: 12.0 / 255.0, blue: 14.0 / 255.0)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-        )
+        .background(Color(white: 0.085))
+        .onAppear {
+            syncLocalDraftsFromActiveSlot()
+        }
+        .onChange(of: service.activeSlot) { _, _ in
+            syncLocalDraftsFromActiveSlot()
+        }
+        .onChange(of: service.currentSlotProfile) { _, updated in
+            if updated.loadedFromKeyboard {
+                syncLocalDraftsFromActiveSlot()
+            }
+        }
+        .alert("Rebuild All 3 Hardware Slots?", isPresented: $ui.showRebuildConfirmation) {
+            Button("Cancel", role: .cancel) {}
+            Button("Rebuild All 3 Slots", role: .destructive) {
+                service.rebuildAllThreeSlots()
+            }
+        } message: {
+            Text("Rewrites Slot 1, Slot 2, and Slot 3 in keyboard SPI NOR flash sequentially. Normally only saving the active slot is needed.")
+        }
+        .alert("Rename Preset", isPresented: Binding(
+            get: { ui.renamingPreset != nil },
+            set: { if !$0 { ui.renamingPreset = nil } }
+        )) {
+            TextField("Preset Name", text: $ui.renameDraft)
+            Button("Cancel", role: .cancel) { ui.renamingPreset = nil }
+            Button("Save") {
+                if let preset = ui.renamingPreset, !ui.renameDraft.trimmingCharacters(in: .whitespaces).isEmpty {
+                    service.renamePreset(id: preset.id, name: ui.renameDraft.trimmingCharacters(in: .whitespaces))
+                }
+                ui.renamingPreset = nil
+            }
+        }
     }
 
-    // MARK: - Header View
+    // MARK: - Top Header & Identity
 
-    private var headerView: some View {
+    private var topHeaderBar: some View {
         HStack(spacing: 12) {
-            // App Icon
-            if let iconUrl = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
-               let nsImg = NSImage(contentsOf: iconUrl) {
-                Image(nsImage: nsImg)
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .frame(width: 38, height: 38)
-                    .clipShape(RoundedRectangle(cornerRadius: 9))
-                    .overlay(RoundedRectangle(cornerRadius: 9).stroke(aperolOrange.opacity(0.35), lineWidth: 1))
-            } else {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 9)
-                        .fill(cardBackground)
-                        .frame(width: 38, height: 38)
-                        .overlay(RoundedRectangle(cornerRadius: 9).stroke(aperolOrange.opacity(0.5), lineWidth: 1))
-                    Image(systemName: "flame.fill")
-                        .font(.system(size: 18, weight: .bold))
-                        .foregroundStyle(aperolOrange)
-                }
-            }
-
-            // Title & Subtitle
             VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     Text("Aperol")
-                        .font(.system(size: 17, weight: .bold))
-                        .foregroundStyle(.white)
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundColor(.white)
 
-                    Text("K70 MK.2")
-                        .font(.system(size: 9.5, weight: .bold).monospaced())
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(aperolOrange.opacity(0.18))
-                        .foregroundStyle(aperolOrange)
-                        .clipShape(Capsule())
+                    Circle()
+                        .fill(service.isConnected ? Color.green : Color.orange.opacity(0.75))
+                        .frame(width: 7, height: 7)
+
+                    Text(connectionSummary)
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.62))
                 }
-
-                Text("Hardware Flash & EEPROM Controller")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Color(white: 0.55))
             }
 
             Spacer()
 
-            // Device Status Badge
             HStack(spacing: 6) {
-                Circle()
-                    .fill(service.isConnected ? Color(red: 0.2, green: 0.85, blue: 0.4) : Color(red: 0.9, green: 0.25, blue: 0.25))
-                    .frame(width: 7, height: 7)
-
-                Text(service.isConnected ? "K70 MK.2" : "Disconnected")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(service.isConnected ? Color(white: 0.85) : Color(white: 0.5))
-            }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4.5)
-            .background(cardBackground)
-            .overlay(RoundedRectangle(cornerRadius: 20).stroke(cardBorder, lineWidth: 1))
-            .clipShape(Capsule())
-        }
-    }
-
-    // MARK: - Hardware Profiles Section
-
-    private var hardwareSlotsSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                HStack(spacing: 5) {
-                    Image(systemName: "memorychip")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(aperolOrange)
-
-                    Text("ONBOARD HARDWARE PROFILES")
-                        .font(.system(size: 9.5, weight: .bold).monospaced())
-                        .foregroundStyle(Color(white: 0.55))
-                }
-
-                Spacer()
-
-                Text("Active: Profile \(service.selectedSlot)")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(aperolOrange)
-            }
-
-            HStack(spacing: 8) {
                 ForEach(1...3, id: \.self) { slot in
-                    slotCard(slot: slot)
+                    slotPill(slot: slot)
                 }
+
+                Button {
+                    service.syncFromKeyboard()
+                } label: {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(.system(size: 11, weight: .semibold))
+                        .frame(width: 26, height: 26)
+                        .background(Color.white.opacity(0.06))
+                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .foregroundColor(.white.opacity(service.isConnected ? 0.85 : 0.35))
+                }
+                .buttonStyle(.plain)
+                .disabled(!service.isConnected || service.isBusy)
+                .help("Sync slots & device info from keyboard flash")
             }
         }
-        .padding(11)
-        .background(cardBackground)
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(cardBorder, lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .padding(.horizontal, 18)
+        .padding(.top, 16)
+        .padding(.bottom, 10)
+        .background(Color(white: 0.065))
+        .overlay(
+            Rectangle()
+                .frame(height: 1)
+                .foregroundColor(Color.white.opacity(0.08)),
+            alignment: .bottom
+        )
     }
 
-    private func slotCard(slot: Int) -> some View {
-        let isSelected = service.selectedSlot == slot
-        let slotColor = service.slotProfiles[slot]?.color ?? Color.secondary
-        let hex = service.slotProfiles[slot]?.hexString ?? "#------"
+    private func slotPill(slot: Int) -> some View {
+        let profile = service.slots[slot] ?? HardwareSlotProfile.defaultSlot(slot, primaryColor: .aperolOrange)
+        let isActive = (service.activeSlot == slot)
 
         return Button {
-            service.switchToHardwareSlot(slot)
+            service.switchToSlot(slot)
         } label: {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    ZStack {
-                        Circle()
-                            .fill(isSelected ? aperolOrange : Color.white.opacity(0.08))
-                            .frame(width: 20, height: 20)
-                        Text("\(slot)")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(isSelected ? .black : Color(white: 0.75))
+            HStack(spacing: 5) {
+                if profile.lighting.mode == .rainbowWave || profile.lighting.mode == .spiralRainbow {
+                    Circle()
+                        .fill(
+                            AngularGradient(
+                                colors: [.red, .yellow, .green, .cyan, .blue, .purple, .red],
+                                center: .center
+                            )
+                        )
+                        .frame(width: 8, height: 8)
+                } else {
+                    Circle()
+                        .fill(profile.lighting.primaryColor.swiftUIColor)
+                        .frame(width: 8, height: 8)
+                }
+
+                Text("M\(slot)")
+                    .font(.system(size: 11, weight: isActive ? .bold : .medium, design: .monospaced))
+                    .foregroundColor(isActive ? .white : .white.opacity(0.65))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(isActive ? Color.white.opacity(0.14) : Color.white.opacity(0.04))
+            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .stroke(isActive ? Color.white.opacity(0.35) : Color.white.opacity(0.08), lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(service.isBusy)
+    }
+
+    private var slotIdentityRow: some View {
+        HStack(spacing: 10) {
+            Text("SLOT \(service.activeSlot)")
+                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                .foregroundColor(.white.opacity(0.55))
+
+            TextField("Onboard Profile Name", text: $ui.slotNameDraft)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12, weight: .medium))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(Color.white.opacity(0.05))
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(Color.white.opacity(0.09), lineWidth: 1)
+                )
+                .onChange(of: ui.slotNameDraft) { _, newValue in
+                    if newValue != service.currentSlotProfile.name {
+                        service.updateActiveSlotName(newValue)
                     }
+                }
+
+            Spacer()
+
+            let synced = service.currentSlotProfile.loadedFromKeyboard
+            Text(synced ? "Synced with Flash" : "Modified")
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background((synced ? Color.green : Color.orange).opacity(0.14))
+                .foregroundColor(synced ? Color.green.opacity(0.9) : Color.orange.opacity(0.95))
+                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+        }
+    }
+
+    private var tabPicker: some View {
+        Picker("", selection: $ui.selectedTab) {
+            ForEach(AperolTab.allCases, id: \.self) { tab in
+                Text(tab.rawValue).tag(tab)
+            }
+        }
+        .pickerStyle(.segmented)
+    }
+
+    // MARK: - Tab 1: Lighting
+
+    private var lightingTab: some View {
+        let profile = service.currentSlotProfile
+        let cfg = profile.lighting
+
+        return VStack(alignment: .leading, spacing: 14) {
+            KeyboardCanvasView(
+                lighting: cfg,
+                topButtons: profile.topButtons,
+                isISO: service.effectiveLayout.isISO,
+                onPaintLed: { ledId in
+                    if let led = K70KeyMap.byId[ledId], led.isProtected {
+                        ui.selectedTab = .topButtons
+                        return
+                    }
+                    service.paintLed(id: ledId, color: ui.brushRGB)
+                },
+                onPaintZone: { zone in
+                    service.paintZone(zone, color: ui.brushRGB)
+                }
+            )
+
+            sectionCard {
+                HStack {
+                    Text("Onboard Lighting Mode")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.88))
 
                     Spacer()
 
-                    if isSelected {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 11))
-                            .foregroundStyle(aperolOrange)
-                    }
-                }
-
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(slotColor)
-                        .frame(width: 12, height: 12)
-                        .overlay(Circle().stroke(Color.white.opacity(0.25), lineWidth: 0.8))
-
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("Profile \(slot)")
-                            .font(.system(size: 10.5, weight: .bold))
-                            .foregroundStyle(isSelected ? .white : Color(white: 0.85))
-
-                        Text(hex)
-                            .font(.system(size: 8.5, weight: .medium).monospaced())
-                            .foregroundStyle(isSelected ? aperolOrange : Color(white: 0.5))
-                    }
-                }
-            }
-            .padding(9)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(isSelected ? aperolOrange.opacity(0.10) : Color.white.opacity(0.02))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(isSelected ? aperolOrange.opacity(0.55) : Color.white.opacity(0.06), lineWidth: 1)
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-        }
-        .buttonStyle(.plain)
-    }
-
-    // MARK: - Color Adjuster Section
-
-    private var colorAdjusterSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                HStack(spacing: 5) {
-                    Image(systemName: "paintpalette")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(aperolOrange)
-
-                    Text("MAIN KEYS COLOR & PREVIEW")
-                        .font(.system(size: 9.5, weight: .bold).monospaced())
-                        .foregroundStyle(Color(white: 0.55))
-                }
-
-                Spacer()
-
-                Text("Volatile Live Stream")
-                    .font(.system(size: 9, weight: .medium))
-                    .foregroundStyle(aperolOrange.opacity(0.85))
-            }
-
-            HStack(spacing: 12) {
-                // Color Picker and Swatch
-                ColorPicker("", selection: $service.selectedColor, supportsOpacity: false)
-                    .labelsHidden()
-                    .frame(width: 32, height: 28)
-                    .onChange(of: service.selectedColor) { _, newColor in
-                        service.hasUserInteractedWithColor = true
-                        service.applyLiveColor(newColor)
-                    }
-
-                // Swatch & Hex Code
-                HStack(spacing: 7) {
-                    RoundedRectangle(cornerRadius: 4)
-                        .fill(service.selectedColor)
-                        .frame(width: 18, height: 18)
-                        .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.white.opacity(0.2), lineWidth: 0.5))
-
-                    Text(service.currentHexColor)
-                        .font(.system(size: 12, weight: .bold).monospaced())
-                        .foregroundStyle(.white)
-
-                    Button {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(service.currentHexColor, forType: .string)
-                        service.copiedHex = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-                            service.copiedHex = false
-                        }
-                    } label: {
-                        Image(systemName: service.copiedHex ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 9.5))
-                            .foregroundStyle(service.copiedHex ? Color.green : Color(white: 0.5))
-                    }
-                    .buttonStyle(.plain)
-                    .help("Copy Hex Color")
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(Color.white.opacity(0.04))
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-
-                Spacer()
-
-                // Re-sync Button
-                Button {
-                    service.hasUserInteractedWithColor = true
-                    service.applyLiveColor(service.selectedColor)
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 9.5, weight: .bold))
-                        Text("Re-sync")
-                            .font(.system(size: 10.5, weight: .medium))
-                    }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(Color.white.opacity(0.05))
-                    .foregroundStyle(Color(white: 0.85))
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.white.opacity(0.08), lineWidth: 1))
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
-                }
-                .buttonStyle(.plain)
-                .help("Re-stream volatile preview color to all keys and top buttons")
-
-                // Release Button
-                Button {
-                    service.releaseToHardwareMode()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "keyboard")
-                            .font(.system(size: 9.5, weight: .bold))
-                        Text("Release")
-                            .font(.system(size: 10.5, weight: .medium))
-                    }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(Color.white.opacity(0.05))
-                    .foregroundStyle(Color(white: 0.85))
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.white.opacity(0.08), lineWidth: 1))
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
-                }
-                .buttonStyle(.plain)
-                .help("Hand control back to keyboard hardware firmware so physical buttons function")
-            }
-
-            // Brightness Slider
-            HStack(spacing: 10) {
-                Image(systemName: "sun.min")
-                    .font(.system(size: 10))
-                    .foregroundStyle(Color(white: 0.5))
-
-                Slider(value: $service.brightness, in: 0.0...1.0, step: 0.05)
-                    .tint(aperolOrange)
-                    .onChange(of: service.brightness) { _, _ in
-                        service.hasUserInteractedWithColor = true
-                        service.applyLiveColor(service.selectedColor)
-                    }
-
-                Image(systemName: "sun.max.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(aperolOrange)
-
-                Text("\(Int((service.brightness * 100).rounded()))%")
-                    .font(.system(size: 10, weight: .bold).monospaced())
-                    .foregroundStyle(Color(white: 0.75))
-                    .frame(width: 34, alignment: .trailing)
-            }
-            .padding(.top, 2)
-        }
-        .padding(11)
-        .background(cardBackground)
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(cardBorder, lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-    }
-
-    // MARK: - Top Buttons & WinLock Section
-
-    private var topButtonsSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                HStack(spacing: 5) {
-                    Image(systemName: "slider.horizontal.2.square.on.square")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(aperolOrange)
-
-                    Text("TOP HARDWARE BUTTONS & WIN-LOCK")
-                        .font(.system(size: 9.5, weight: .bold).monospaced())
-                        .foregroundStyle(Color(white: 0.55))
-                }
-
-                Spacer()
-
-                HStack(spacing: 4) {
-                    Image(systemName: service.isTopButtonsAutoSynced ? "checkmark.circle.fill" : "slider.horizontal.3")
-                        .font(.system(size: 9))
-                        .foregroundStyle(service.isTopButtonsAutoSynced ? Color.green : aperolOrange)
-                    Text(service.isTopButtonsAutoSynced ? "Auto-Synced" : "Custom Accent")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(service.isTopButtonsAutoSynced ? Color.green : aperolOrange)
-                }
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background((service.isTopButtonsAutoSynced ? Color.green : aperolOrange).opacity(0.12))
-                .clipShape(Capsule())
-            }
-
-            // WinLock Action Disable Toggle
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Image(systemName: service.isWinLockDisabled ? "lock.slash.fill" : "lock.fill")
-                            .font(.system(size: 11))
-                            .foregroundStyle(service.isWinLockDisabled ? aperolOrange : Color(white: 0.6))
-
-                        Text("Disable Physical WinLock Key Action")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.white)
-                    }
-
-                    Text("Pressing physical lock key has zero effect; never locks macOS Option/Win keys")
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(Color(white: 0.5))
-                }
-
-                Spacer()
-
-                Toggle("", isOn: $service.isWinLockDisabled)
-                    .toggleStyle(SwitchToggleStyle(tint: aperolOrange))
-                    .labelsHidden()
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .background(Color.white.opacity(0.03))
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.05), lineWidth: 1))
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-
-            // Unified 3-Button Overview (Profile, Brightness, WinLock)
-            HStack(spacing: 8) {
-                topButtonStatusBadge(
-                    title: "Profile Button",
-                    icon: "person.crop.circle",
-                    color: service.profileButtonColor
-                )
-
-                topButtonStatusBadge(
-                    title: "Brightness",
-                    icon: "sun.max.fill",
-                    color: service.brightnessButtonColor
-                )
-
-                topButtonStatusBadge(
-                    title: "WinLock",
-                    icon: "lock.fill",
-                    color: service.winLockLockedColor
-                )
-            }
-
-            // Auto-Sync Toggle & Custom Override Disclosure
-            HStack {
-                Toggle(isOn: $service.isTopButtonsAutoSynced) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("Auto-Sync with Active Profile Color")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.white)
-                        Text("Top buttons always follow the active profile color for complete visual uniformity")
-                            .font(.system(size: 8.5))
-                            .foregroundStyle(Color(white: 0.5))
-                    }
-                }
-                .toggleStyle(SwitchToggleStyle(tint: aperolOrange))
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(Color.white.opacity(0.02))
-            .clipShape(RoundedRectangle(cornerRadius: 6))
-
-            // Optional Individual Pickers if Auto-Sync is turned off
-            if !service.isTopButtonsAutoSynced {
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
-                    topButtonColorCard(
-                        title: "WinLock (Locked)",
-                        icon: "lock.fill",
-                        color: $service.winLockLockedColor
-                    )
-
-                    topButtonColorCard(
-                        title: "WinLock (Unlocked)",
-                        icon: "lock.open.fill",
-                        color: $service.winLockUnlockedColor,
-                        accessoryButton: {
-                            Button {
-                                service.matchWinLockUnlockedToLocked()
-                            } label: {
-                                Text("Match")
-                                    .font(.system(size: 8, weight: .bold))
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 2)
-                                    .background(aperolOrange.opacity(0.15))
-                                    .foregroundStyle(aperolOrange)
-                                    .clipShape(Capsule())
+                    Picker("", selection: Binding(
+                        get: { cfg.mode },
+                        set: { newMode in
+                            service.updateActiveLighting { l in
+                                l.mode = newMode
+                                if newMode == .spiralRainbow && !NxpEffectDirection.spiralDirections.contains(l.direction) {
+                                    l.direction = .clockwise
+                                } else if (newMode == .rainbowWave || newMode == .colorWave) && !NxpEffectDirection.waveDirections.contains(l.direction) {
+                                    l.direction = .right
+                                }
                             }
-                            .buttonStyle(.plain)
                         }
-                    )
-
-                    topButtonColorCard(
-                        title: "Profile Button",
-                        icon: "person.crop.circle",
-                        color: $service.profileButtonColor
-                    )
-
-                    topButtonColorCard(
-                        title: "Brightness Button",
-                        icon: "sun.max.fill",
-                        color: $service.brightnessButtonColor
-                    )
-                }
-                .transition(.opacity.combined(with: .move(edge: .top)))
-            }
-        }
-        .padding(11)
-        .background(cardBackground)
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(cardBorder, lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-    }
-
-    private func topButtonStatusBadge(title: String, icon: String, color: Color) -> some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(color)
-                .frame(width: 10, height: 10)
-                .overlay(Circle().stroke(Color.white.opacity(0.25), lineWidth: 0.5))
-                .shadow(color: color.opacity(0.6), radius: 3)
-
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 3) {
-                    Image(systemName: icon)
-                        .font(.system(size: 8))
-                        .foregroundStyle(Color(white: 0.7))
-                    Text(title)
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                }
-                Text(AperolK70Service.hexFromColor(color))
-                    .font(.system(size: 8, weight: .medium).monospaced())
-                    .foregroundStyle(Color(white: 0.5))
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .frame(maxWidth: .infinity)
-        .background(Color.white.opacity(0.04))
-        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.white.opacity(0.06), lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: 6))
-    }
-
-    private func topButtonColorCard<Accessory: View>(
-        title: String,
-        icon: String,
-        color: Binding<Color>,
-        @ViewBuilder accessoryButton: () -> Accessory = { EmptyView() }
-    ) -> some View {
-        let hex = AperolK70Service.hexFromColor(color.wrappedValue)
-        return HStack(spacing: 8) {
-            ColorPicker("", selection: color, supportsOpacity: false)
-                .labelsHidden()
-                .frame(width: 24, height: 24)
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 4) {
-                    Image(systemName: icon)
-                        .font(.system(size: 9))
-                        .foregroundStyle(aperolOrange)
-
-                    Text(title)
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Color(white: 0.9))
-                        .lineLimit(1)
+                    )) {
+                        ForEach(HardwareLightingMode.allCases, id: \.self) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 210)
                 }
 
-                HStack(spacing: 5) {
-                    Text(hex)
-                        .font(.system(size: 8.5, weight: .medium).monospaced())
-                        .foregroundStyle(Color(white: 0.5))
-
-                    accessoryButton()
+                if cfg.mode == .staticLighting {
+                    staticLightingControls(cfg: cfg)
+                } else {
+                    effectControls(cfg: cfg)
                 }
             }
-            Spacer(minLength: 0)
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 7)
-        .background(Color.white.opacity(0.03))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.05), lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
-    // MARK: - Preset Palettes Section
+    @ViewBuilder
+    private func staticLightingControls(cfg: HardwareLightingConfig) -> some View {
+        Divider().overlay(Color.white.opacity(0.08))
 
-    private var presetsSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        HStack(spacing: 12) {
+            Picker("Scope", selection: Binding(
+                get: { cfg.isPerKeyCustom },
+                set: { perKey in
+                    service.updateActiveLighting { l in
+                        l.isPerKeyCustom = perKey
+                    }
+                }
+            )) {
+                Text("Uniform All Keys").tag(false)
+                Text("Per-Key Custom").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 240)
+
+            Spacer()
+
+            Button("Fill All Uniform") {
+                service.fillAllUniform(color: ui.brushRGB)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+
+        HStack(spacing: 10) {
+            Text(cfg.isPerKeyCustom ? "Brush Color" : "All-Keys Color")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(.white.opacity(0.75))
+
+            Spacer()
+
+            ColorPicker("", selection: Binding(
+                get: { ui.brushRGB.swiftUIColor },
+                set: { newColor in
+                    let rgb = RGBColor(swiftUIColor: newColor)
+                    ui.brushRGB = rgb
+                    ui.hexInput = rgb.hexString
+                    if !cfg.isPerKeyCustom {
+                        service.fillAllUniform(color: rgb)
+                    }
+                }
+            ), supportsOpacity: false)
+            .labelsHidden()
+
+            TextField("#RRGGBB", text: $ui.hexInput)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12, design: .monospaced))
+                .frame(width: 78)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Color.white.opacity(0.06))
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .onSubmit {
+                    if let parsed = RGBColor(hex: ui.hexInput) {
+                        ui.brushRGB = parsed
+                        ui.hexInput = parsed.hexString
+                        if !cfg.isPerKeyCustom {
+                            service.fillAllUniform(color: parsed)
+                        }
+                    }
+                }
+
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(ui.brushRGB.hexString, forType: .string)
+                service.copiedHex = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                    service.copiedHex = false
+                }
+            } label: {
+                Image(systemName: service.copiedHex ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 11))
+                    .foregroundColor(.white.opacity(0.75))
+            }
+            .buttonStyle(.plain)
+            .help("Copy Hex")
+        }
+
+        // Presets strip
+        VStack(alignment: .leading, spacing: 6) {
             HStack {
-                HStack(spacing: 5) {
-                    Image(systemName: "square.grid.2x2")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(aperolOrange)
-
-                    Text("PRESET COLOR PALETTES")
-                        .font(.system(size: 9.5, weight: .bold).monospaced())
-                        .foregroundStyle(Color(white: 0.55))
-                }
-
+                Text("Saved Presets")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(.white.opacity(0.55))
                 Spacer()
-
                 Button {
                     service.addCurrentColorAsPreset()
                 } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "plus")
-                            .font(.system(size: 8.5, weight: .bold))
-                        Text("Add Active")
-                            .font(.system(size: 9.5, weight: .semibold))
-                    }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(aperolOrange.opacity(0.15))
-                    .foregroundStyle(aperolOrange)
-                    .clipShape(Capsule())
+                    Label("Save Current", systemImage: "plus")
+                        .font(.system(size: 11, weight: .medium))
                 }
                 .buttonStyle(.plain)
-                .help("Add the currently selected color as a preset")
-
-                Button {
-                    service.restoreDefaultPresets()
-                } label: {
-                    Image(systemName: "arrow.counterclockwise")
-                        .font(.system(size: 9))
-                        .foregroundStyle(Color(white: 0.45))
-                }
-                .buttonStyle(.plain)
-                .help("Restore curated factory color presets")
+                .foregroundColor(.white.opacity(0.75))
             }
 
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 102))], spacing: 6) {
-                ForEach(service.presets) { preset in
-                    presetChip(preset: preset)
-                }
-            }
-        }
-        .padding(11)
-        .background(cardBackground)
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(cardBorder, lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-    }
-
-    private func presetChip(preset: ColorPreset) -> some View {
-        let isHovered = service.hoveredPresetId == preset.id
-        let isEditing = service.editingPresetId == preset.id
-
-        return VStack(spacing: 3) {
-            HStack(spacing: 5) {
-                Button {
-                    service.hasUserInteractedWithColor = true
-                    service.selectedColor = preset.color
-                    service.applyLiveColor(preset.color)
-                } label: {
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(preset.color)
-                            .frame(width: 9, height: 9)
-                            .overlay(Circle().stroke(Color.white.opacity(0.2), lineWidth: 0.5))
-
-                        Text(preset.name)
-                            .font(.system(size: 9.5, weight: .medium))
-                            .foregroundStyle(Color(white: 0.85))
-                            .lineLimit(1)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .buttonStyle(.plain)
-
-                if isHovered || isEditing {
-                    Button {
-                        service.editingPresetId = isEditing ? nil : preset.id
-                    } label: {
-                        Image(systemName: "pencil")
-                            .font(.system(size: 9))
-                            .foregroundStyle(isEditing ? aperolOrange : Color(white: 0.55))
-                    }
-                    .buttonStyle(.plain)
-
-                    if service.presets.count > 1 {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(service.presets) { preset in
                         Button {
-                            service.deletePreset(id: preset.id)
+                            let rgb = preset.rgb
+                            ui.brushRGB = rgb
+                            ui.hexInput = rgb.hexString
+                            if !cfg.isPerKeyCustom {
+                                service.fillAllUniform(color: rgb)
+                            }
                         } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 8.5))
-                                .foregroundStyle(Color(white: 0.45))
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(preset.color)
+                                    .frame(width: 10, height: 10)
+                                    .overlay(Circle().stroke(Color.white.opacity(0.25), lineWidth: 0.5))
+                                Text(preset.name)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(.white.opacity(0.85))
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(Color.white.opacity(0.05))
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .stroke(Color.white.opacity(0.09), lineWidth: 1)
+                            )
                         }
                         .buttonStyle(.plain)
+                        .contextMenu {
+                            Button("Rename") {
+                                ui.renameDraft = preset.name
+                                ui.renamingPreset = preset
+                            }
+                            Button("Delete", role: .destructive) {
+                                service.deletePreset(id: preset.id)
+                            }
+                        }
                     }
                 }
             }
-
-            if isEditing {
-                VStack(spacing: 4) {
-                    TextField("Name", text: Binding(
-                        get: { preset.name },
-                        set: { service.renamePreset(id: preset.id, name: $0) }
-                    ))
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 9.5))
-                    .padding(3)
-                    .background(Color.black.opacity(0.3))
-                    .clipShape(RoundedRectangle(cornerRadius: 4))
-
-                    HStack(spacing: 4) {
-                        ColorPicker("", selection: Binding(
-                            get: { preset.color },
-                            set: { service.setPresetColor(id: preset.id, color: $0) }
-                        ), supportsOpacity: false)
-                        .labelsHidden()
-
-                        Spacer()
-
-                        Button("Use Active") {
-                            service.setPresetColor(id: preset.id, color: service.selectedColor)
-                        }
-                        .font(.system(size: 8.5, weight: .bold))
-                        .buttonStyle(.plain)
-                        .foregroundStyle(aperolOrange)
-                    }
-                }
-                .padding(.top, 2)
-            }
-        }
-        .padding(.horizontal, 7)
-        .padding(.vertical, 5)
-        .background(Color.white.opacity(isHovered || isEditing ? 0.06 : 0.025))
-        .overlay(RoundedRectangle(cornerRadius: 6).stroke(isEditing ? aperolOrange.opacity(0.4) : Color.white.opacity(0.04), lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: 6))
-        .onHover { hovering in
-            if hovering { service.hoveredPresetId = preset.id }
-            else if service.hoveredPresetId == preset.id { service.hoveredPresetId = nil }
         }
     }
 
-    // MARK: - Status Toast
+    @ViewBuilder
+    private func effectControls(cfg: HardwareLightingConfig) -> some View {
+        Divider().overlay(Color.white.opacity(0.08))
 
-    private func statusBanner(msg: String) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: msg.contains("✓") ? "checkmark.circle.fill" : "info.circle.fill")
+        if cfg.mode.supportsSpeed {
+            HStack {
+                Text("Speed")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(.white.opacity(0.75))
+                Spacer()
+                Picker("", selection: Binding(
+                    get: { cfg.speed },
+                    set: { s in service.updateActiveLighting { $0.speed = s } }
+                )) {
+                    ForEach(NxpEffectSpeed.allCases, id: \.self) { s in
+                        Text(s.displayName).tag(s)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 220)
+            }
+        }
+
+        if cfg.mode.supportsDurationStep {
+            HStack {
+                Text("Key Fade Duration")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(.white.opacity(0.75))
+                Spacer()
+                Picker("", selection: Binding(
+                    get: { cfg.duration },
+                    set: { d in service.updateActiveLighting { $0.duration = d } }
+                )) {
+                    ForEach(NxpEffectDuration.allCases, id: \.self) { d in
+                        Text(d.displayName).tag(d)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 220)
+            }
+        }
+
+        if cfg.mode.supportsWaveDirection {
+            HStack {
+                Text("Direction")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(.white.opacity(0.75))
+                Spacer()
+                Picker("", selection: Binding(
+                    get: { cfg.direction },
+                    set: { d in service.updateActiveLighting { $0.direction = d } }
+                )) {
+                    ForEach(NxpEffectDirection.waveDirections, id: \.self) { d in
+                        Text(d.displayName).tag(d)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 250)
+            }
+        }
+
+        if cfg.mode.supportsSpiralDirection {
+            HStack {
+                Text("Rotation")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(.white.opacity(0.75))
+                Spacer()
+                Picker("", selection: Binding(
+                    get: { cfg.direction },
+                    set: { d in service.updateActiveLighting { $0.direction = d } }
+                )) {
+                    ForEach(NxpEffectDirection.spiralDirections, id: \.self) { d in
+                        Text(d.displayName).tag(d)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 220)
+            }
+        }
+
+        if cfg.mode.supportsTwoColorOrRandom {
+            HStack {
+                Text("Palette")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(.white.opacity(0.75))
+                Spacer()
+                Picker("", selection: Binding(
+                    get: { cfg.useRandomColors },
+                    set: { rnd in service.updateActiveLighting { $0.useRandomColors = rnd } }
+                )) {
+                    Text("Custom 2-Color").tag(false)
+                    Text("Random Colors").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 240)
+            }
+
+            if !cfg.useRandomColors {
+                HStack(spacing: 16) {
+                    colorBindingRow(title: "Color 1", rgb: cfg.primaryColor) { col in
+                        service.updateActiveLighting { $0.primaryColor = col }
+                    }
+                    colorBindingRow(title: "Color 2", rgb: cfg.secondaryColor) { col in
+                        service.updateActiveLighting { $0.secondaryColor = col }
+                    }
+                }
+            }
+        }
+
+        if cfg.mode == .gradient {
+            HStack(spacing: 16) {
+                colorBindingRow(title: "Stop 1", rgb: cfg.primaryColor) { col in
+                    service.updateActiveLighting { $0.primaryColor = col }
+                }
+                colorBindingRow(title: "Stop 2", rgb: cfg.secondaryColor) { col in
+                    service.updateActiveLighting { $0.secondaryColor = col }
+                }
+                if let third = cfg.tertiaryColor {
+                    colorBindingRow(title: "Stop 3", rgb: third) { col in
+                        service.updateActiveLighting { $0.tertiaryColor = col }
+                    }
+                }
+            }
+
+            HStack {
+                Toggle("3rd Color Stop", isOn: Binding(
+                    get: { cfg.tertiaryColor != nil },
+                    set: { enabled in
+                        service.updateActiveLighting { $0.tertiaryColor = enabled ? .white : nil }
+                    }
+                ))
                 .font(.system(size: 11))
-                .foregroundStyle(msg.contains("✓") ? Color(red: 0.2, green: 0.85, blue: 0.4) : aperolOrange)
 
-            Text(msg)
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(Color(white: 0.85))
-                .lineLimit(1)
+                Spacer()
+
+                Text(String(format: "Cycle: %.1fs", cfg.gradientDurationSeconds))
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.7))
+
+                Slider(
+                    value: Binding(
+                        get: { cfg.gradientDurationSeconds },
+                        set: { sec in service.updateActiveLighting { $0.gradientDurationSeconds = sec } }
+                    ),
+                    in: 1.0...20.0,
+                    step: 0.5
+                )
+                .frame(width: 170)
+            }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .frame(maxWidth: .infinity)
-        .background(Color.white.opacity(0.04))
-        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.white.opacity(0.06), lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: 6))
+
+        Text("Runs directly on the keyboard MCU (0% macOS CPU) once written via Save Slot \(service.activeSlot).")
+            .font(.system(size: 11))
+            .foregroundColor(.white.opacity(0.5))
     }
 
-    // MARK: - Bottom Primary Action Buttons
+    // MARK: - Tab 2: Top Buttons
 
-    private var bottomActionsView: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 8) {
-                // Button 1: Save to Profile X
-                Button {
-                    service.flashColorToHardware(slot: service.selectedSlot)
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "arrow.down.doc.fill")
-                            .font(.system(size: 11, weight: .bold))
-                        Text("Save to Profile \(service.selectedSlot)")
-                            .font(.system(size: 11, weight: .semibold))
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 9)
-                    .background(Color.white.opacity(0.06))
-                    .foregroundStyle(.white)
-                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.white.opacity(0.08), lineWidth: 1))
-                    .clipShape(RoundedRectangle(cornerRadius: 7))
-                }
-                .buttonStyle(.plain)
-                .help("Commits color to Profile \(service.selectedSlot) in keyboard hardware flash (EEPROM)")
+    private var topButtonsTab: some View {
+        let profile = service.currentSlotProfile
+        let top = profile.topButtons
 
-                // Button 2: Save All 3 & Quit (0 MB RAM)
-                Button {
-                    service.flashAndQuit()
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "bolt.fill")
-                            .font(.system(size: 11, weight: .bold))
-                        Text("Save All 3 & Quit")
-                            .font(.system(size: 11, weight: .bold))
+        return VStack(alignment: .leading, spacing: 14) {
+            sectionCard {
+                Toggle(isOn: Binding(
+                    get: { top.autoSync },
+                    set: { auto in
+                        service.updateActiveTopButtons { t in
+                            t.autoSync = auto
+                        }
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 9)
-                    .background(
-                        LinearGradient(
-                            colors: [aperolOrange, Color(red: 217.0 / 255.0, green: 83.0 / 255.0, blue: 15.0 / 255.0)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                    .foregroundStyle(.white)
-                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.white.opacity(0.25), lineWidth: 0.5))
-                    .clipShape(RoundedRectangle(cornerRadius: 7))
-                    .shadow(color: aperolOrange.opacity(0.30), radius: 5, y: 2)
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Auto-Sync Top 3 Buttons with Primary Color")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(.white)
+                        Text("Keeps Profile, Brightness, and WinLock LEDs identical to the rest of the keyboard.")
+                            .font(.system(size: 11))
+                            .foregroundColor(.white.opacity(0.55))
+                    }
                 }
-                .buttonStyle(.plain)
-                .help("Flashes all 3 profiles + WinLock custom colors to hardware flash and exits immediately (0 MB RAM)")
+                .toggleStyle(.switch)
             }
 
-            // Restore Helper
-            HStack(spacing: 8) {
-                Button {
-                    service.resetFactoryProfiles()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "wrench.and.screwdriver")
-                            .font(.system(size: 9))
-                        Text("Rebuild All 3 Hardware Slots")
-                            .font(.system(size: 9.5, weight: .medium))
+            sectionCard {
+                HStack {
+                    Text("Individual Top-Button LEDs (`PROFILE.I`)")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.88))
+                    Spacer()
+                    Button("Match Primary Color") {
+                        let primary = profile.lighting.primaryColor
+                        service.updateActiveTopButtons { t in
+                            t.profile = primary
+                            t.brightness = primary
+                            t.winLockLocked = primary
+                            t.winLockUnlocked = primary
+                        }
                     }
-                    .foregroundStyle(Color(white: 0.55))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(top.autoSync)
                 }
-                .buttonStyle(.plain)
-                .help("Re-initializes all 3 profiles with valid active flags in hardware EEPROM")
 
-                Text("•")
-                    .font(.system(size: 8))
-                    .foregroundStyle(Color(white: 0.25))
-
-                Text("Hold ESC while plugging USB (5s) for hardware factory reset")
-                    .font(.system(size: 9))
-                    .foregroundStyle(Color(white: 0.40))
+                let resolved = top.resolved(primary: profile.lighting.primaryColor)
+                VStack(spacing: 10) {
+                    topButtonRow(title: "Profile Switch Button", rgb: resolved.profile, disabled: top.autoSync) { col in
+                        service.updateActiveTopButtons { $0.profile = col }
+                    }
+                    topButtonRow(title: "Brightness Button", rgb: resolved.brightness, disabled: top.autoSync) { col in
+                        service.updateActiveTopButtons { $0.brightness = col }
+                    }
+                    topButtonRow(title: "WinLock (Locked State)", rgb: resolved.winLockLocked, disabled: top.autoSync) { col in
+                        service.updateActiveTopButtons { $0.winLockLocked = col }
+                    }
+                    topButtonRow(title: "WinLock (Unlocked / macOS Active)", rgb: resolved.winLockUnlocked, disabled: top.autoSync) { col in
+                        service.updateActiveTopButtons { $0.winLockUnlocked = col }
+                    }
+                }
             }
-            .padding(.top, 2)
+        }
+    }
+
+    // MARK: - Tab 3: Hardware Settings
+
+    private var hardwareTab: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            sectionCard {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Hardware Brightness")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(.white.opacity(0.9))
+                        Text("Native 4-step backlight controller (0%, 33%, 66%, 100%).")
+                            .font(.system(size: 11))
+                            .foregroundColor(.white.opacity(0.55))
+                    }
+                    Spacer()
+                    Picker("", selection: Binding(
+                        get: { service.hardwareBrightness },
+                        set: { service.applyHardwareBrightness($0) }
+                    )) {
+                        ForEach(NxpHardwareBrightness.allCases, id: \.self) { level in
+                            Text(level.shortLabel).tag(level)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 240)
+                }
+
+                Divider().overlay(Color.white.opacity(0.08))
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("USB Polling Rate")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(.white.opacity(0.9))
+                        Text("Applies immediately; keyboard briefly re-enumerates USB.")
+                            .font(.system(size: 11))
+                            .foregroundColor(.white.opacity(0.55))
+                    }
+                    Spacer()
+                    Picker("", selection: Binding(
+                        get: { service.pollingRate },
+                        set: { service.applyPollingRate($0) }
+                    )) {
+                        ForEach(NxpPollingRate.allCases, id: \.self) { rate in
+                            Text(rate.displayName).tag(rate)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 280)
+                }
+
+                Divider().overlay(Color.white.opacity(0.08))
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Keyboard Visual Layout")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(.white.opacity(0.9))
+                        Text("Auto uses MCU-reported layout; uniform lighting always writes ISO keys too.")
+                            .font(.system(size: 11))
+                            .foregroundColor(.white.opacity(0.55))
+                    }
+                    Spacer()
+                    Picker("", selection: Binding(
+                        get: { service.layoutOverride },
+                        set: { service.layoutOverride = $0 }
+                    )) {
+                        Text("Auto").tag(NxpHardwareLayout?.none)
+                        Text("ANSI (US)").tag(NxpHardwareLayout?.some(.us))
+                        Text("ISO (UK/TR/EU)").tag(NxpHardwareLayout?.some(.ukIso))
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 260)
+                }
+            }
+
+            sectionCard {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Profile Switch Flash Indication")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(.white.opacity(0.9))
+                        Text("Briefly flashes hardware LEDs to confirm profile switches.")
+                            .font(.system(size: 11))
+                            .foregroundColor(.white.opacity(0.55))
+                    }
+                    Spacer()
+                    ColorPicker("", selection: Binding(
+                        get: { service.profileSwitchIndicatorColor.swiftUIColor },
+                        set: { service.profileSwitchIndicatorColor = RGBColor(swiftUIColor: $0) }
+                    ), supportsOpacity: false)
+                    .labelsHidden()
+
+                    Stepper("\(service.profileSwitchIndicatorSeconds)s", value: $service.profileSwitchIndicatorSeconds, in: 1...5)
+                        .font(.system(size: 11, design: .monospaced))
+                        .frame(width: 85)
+
+                    Button("Test Flash") {
+                        service.triggerProfileSwitchIndicator()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(!service.isConnected || service.isBusy)
+                }
+            }
+
+            sectionCard {
+                HStack {
+                    Image(systemName: "lock.open.fill")
+                        .foregroundColor(.green.opacity(0.85))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("macOS Option / Command Protection Active")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(.white.opacity(0.9))
+                        Text("WinLock key-lock is permanently forced off (`0x00`) in HID commands and `PROFILE.DAT`.")
+                            .font(.system(size: 11))
+                            .foregroundColor(.white.opacity(0.55))
+                    }
+                    Spacer()
+                }
+
+                Divider().overlay(Color.white.opacity(0.08))
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Flash Maintenance")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(.white.opacity(0.9))
+                        Text("Formats and rewrites all 3 onboard hardware slots cleanly.")
+                            .font(.system(size: 11))
+                            .foregroundColor(.white.opacity(0.55))
+                    }
+                    Spacer()
+                    Button("Rebuild All 3 Slots") {
+                        ui.showRebuildConfirmation = true
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(!service.isConnected || service.isBusy)
+                }
+            }
+        }
+    }
+
+    // MARK: - Footer Bar
+
+    private var footerActionBar: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                if service.isBusy {
+                    ProgressView(value: service.operationProgress)
+                        .progressViewStyle(.linear)
+                        .frame(width: 220)
+                }
+                Text(service.statusMessage ?? (service.isConnected ? "Ready" : "Waiting for Corsair K70 RGB MK.2..."))
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.68))
+                    .lineLimit(1)
+            }
+
+            Spacer()
+
+            Button("Hardware Mode") {
+                service.releaseToHardwareMode()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
+            .disabled(!service.isConnected || service.isBusy)
+
+            Button("Save Slot \(service.activeSlot)") {
+                service.saveActiveSlotToFlash(thenQuit: false)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(Color(red: 242.0 / 255.0, green: 101.0 / 255.0, blue: 34.0 / 255.0))
+            .controlSize(.regular)
+            .disabled(!service.isConnected || service.isBusy)
+
+            Button("Save & Quit") {
+                service.saveActiveSlotToFlash(thenQuit: true)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
+            .disabled(!service.isConnected || service.isBusy)
+            .help("Writes active slot to SPI flash, returns to Hardware Mode, and exits (0 MB RAM)")
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
+        .background(Color(white: 0.065))
+    }
+
+    // MARK: - Helper Subviews & State Sync
+
+    private var connectionSummary: String {
+        guard service.isConnected else { return "Disconnected" }
+        if let info = service.deviceInfo {
+            return "K70 MK.2 · FW \(info.firmwareVersionString) · \(info.pollingRate.displayName)"
+        }
+        return service.deviceName
+    }
+
+    private func syncLocalDraftsFromActiveSlot(onlyIfEmptyOrUntouched: Bool = false) {
+        let profile = service.currentSlotProfile
+        if !onlyIfEmptyOrUntouched || ui.slotNameDraft.isEmpty {
+            ui.slotNameDraft = profile.name
+        }
+        if !onlyIfEmptyOrUntouched {
+            ui.brushRGB = profile.lighting.primaryColor
+            ui.hexInput = ui.brushRGB.hexString
+        }
+    }
+
+    private func sectionCard<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            content()
+        }
+        .padding(14)
+        .background(Color.white.opacity(0.035))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(Color.white.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    private func colorBindingRow(
+        title: String,
+        rgb: RGBColor,
+        onChange: @escaping (RGBColor) -> Void
+    ) -> some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(.white.opacity(0.75))
+            ColorPicker("", selection: Binding(
+                get: { rgb.swiftUIColor },
+                set: { onChange(RGBColor(swiftUIColor: $0)) }
+            ), supportsOpacity: false)
+            .labelsHidden()
+            Text(rgb.hexString)
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundColor(.white.opacity(0.55))
+        }
+    }
+
+    private func topButtonRow(
+        title: String,
+        rgb: RGBColor,
+        disabled: Bool,
+        onChange: @escaping (RGBColor) -> Void
+    ) -> some View {
+        HStack {
+            Text(title)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(.white.opacity(disabled ? 0.42 : 0.85))
+            Spacer()
+            Text(rgb.hexString)
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundColor(.white.opacity(disabled ? 0.35 : 0.6))
+            ColorPicker("", selection: Binding(
+                get: { rgb.swiftUIColor },
+                set: { onChange(RGBColor(swiftUIColor: $0)) }
+            ), supportsOpacity: false)
+            .labelsHidden()
+            .disabled(disabled)
         }
     }
 }

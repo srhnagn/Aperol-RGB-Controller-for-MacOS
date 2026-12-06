@@ -11,25 +11,49 @@ STAGE_DIR="build/stage"
 APP_BUNDLE="$STAGE_DIR/$APP_NAME.app"
 
 INSTALL=0
+RUN_TESTS=0
 for arg in "$@"; do
     case "$arg" in
         --install) INSTALL=1 ;;
+        --test) RUN_TESTS=1 ;;
     esac
 done
 
-echo "▸ Compiling Aperol RGB Controller for Apple Silicon (macOS 14+)..."
 mkdir -p build/stage "$STAGE_DIR"
 
+if [[ "$RUN_TESTS" -eq 1 ]]; then
+    echo "▸ Running Aperol NXP Protocol Unit Tests..."
+    swiftc -O \
+        -target arm64-apple-macosx14.0 \
+        -sdk "$(xcrun --show-sdk-path)" \
+        -parse-as-library \
+        -framework AppKit \
+        -framework SwiftUI \
+        -framework Foundation \
+        -framework CoreGraphics \
+        Sources/Aperol/K70KeyMap.swift \
+        Sources/Aperol/NxpProtocol.swift \
+        Tests/NxpProtocolTests.swift \
+        -o "build/NxpProtocolTests"
+    ./build/NxpProtocolTests
+fi
+
+echo "▸ Compiling Aperol RGB Controller v2.0 for Apple Silicon (macOS 14+)..."
 swiftc -O \
     -target arm64-apple-macosx14.0 \
     -sdk "$(xcrun --show-sdk-path)" \
+    -parse-as-library \
     -framework AppKit \
     -framework SwiftUI \
     -framework IOKit \
     -framework Foundation \
-    Sources/Aperol/App.swift \
+    -framework CoreGraphics \
+    Sources/Aperol/K70KeyMap.swift \
+    Sources/Aperol/NxpProtocol.swift \
     Sources/Aperol/AperolK70Service.swift \
+    Sources/Aperol/KeyboardCanvasView.swift \
     Sources/Aperol/ContentView.swift \
+    Sources/Aperol/App.swift \
     -o "build/Aperol"
 
 echo "▸ Assembling App Bundle..."
@@ -58,9 +82,9 @@ cat <<EOF > "$APP_BUNDLE/Contents/Info.plist"
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>2.0.0</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>2</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>LSMinimumSystemVersion</key>
