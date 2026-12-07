@@ -23,7 +23,8 @@ struct NxpProtocolTestsRunner {
         testDeviceInfoDecoder()
         testLivePlanarDirtyChannelDiffing()
         testWinLockDisabledPacket()
-        print("ALL 10 NXP PROTOCOL TEST SUITES PASSED ✓")
+        testClearProfileAndStatusDescriptions()
+        print("ALL 11 NXP PROTOCOL TEST SUITES PASSED ✓")
     }
 
     static func testKeyMap() {
@@ -260,5 +261,16 @@ struct NxpProtocolTestsRunner {
     static func testWinLockDisabledPacket() {
         let pkt = NxpProtocol.winLockDisabledPacket()
         check(pkt.count == 64 && Array(pkt[0..<4]) == [0x07, 0x48, 0x00, 0x00], "WinLock disable packet mismatch")
+    }
+
+    static func testClearProfileAndStatusDescriptions() {
+        let clr = NxpProtocol.clearProfileInfoPacket(slot0Based: 2)
+        check(clr.count == 64 && Array(clr[0..<4]) == [0x07, 0x15, 0x02, 0x00], "clearProfile header mismatch")
+        check(Array(clr[4..<24]).allSatisfy { $0 == 0 }, "clearProfile payload & flag byte 23 must be 0x00")
+
+        let commit = NxpProtocol.commitProfileInfoPacket(slot0Based: 2, guid: [], hwId: [])
+        check(commit[23] == 0x01, "commitProfileInfo flag byte 23 must be 0x01")
+        check(NxpProtocol.statusDescription(0x00) == "OK", "statusDescription 0x00 mismatch")
+        check(NxpProtocol.statusDescription(0x0C) == "CommitRequired", "statusDescription 0x0C mismatch")
     }
 }

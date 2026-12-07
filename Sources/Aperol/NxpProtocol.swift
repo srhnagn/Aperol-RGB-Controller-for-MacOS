@@ -545,6 +545,25 @@ public enum NxpProtocol {
         return padReport(bytes)
     }
 
+    /// Sends null GUID + zero hwId + flag `0x00` to clear a slot before rewriting files (iCUE `clearProfile`).
+    public static func clearProfileInfoPacket(slot0Based: UInt8) -> [UInt8] {
+        padReport([0x07, 0x15, min(2, slot0Based), 0x00])
+    }
+
+    public static func statusDescription(_ st: UInt8) -> String {
+        switch st {
+        case 0x00: return "OK"
+        case 0x01: return "Busy/InProgress"
+        case 0x03: return "FileAlreadyOpen"
+        case 0x04: return "EOF/OK"
+        case 0x05: return "FileNotFound"
+        case 0x0C: return "CommitRequired"
+        case 0x0D: return "Timeout/NotReady"
+        case 0xFE: return "HIDReadFailed"
+        default: return String(format: "Status(0x%02X)", st)
+        }
+    }
+
     public static func deviceInfoRequestPacket() -> [UInt8] {
         padReport([0x0E, 0x01, 0x00, 0x00])
     }

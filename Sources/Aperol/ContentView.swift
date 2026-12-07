@@ -807,6 +807,37 @@ public struct ContentView: View {
                     .disabled(!service.isConnected || service.isBusy)
                 }
             }
+
+            sectionCard {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Diagnostic Logs")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(.white.opacity(0.9))
+                        Text("~/Library/Logs/Aperol/aperol.log")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.5))
+                    }
+                    Spacer()
+                    Button("Open Log") {
+                        service.openLogFile()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button("Copy Logs") {
+                        service.copyRecentLogsToClipboard()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button("Clear") {
+                        service.clearLogFile()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
         }
     }
 
@@ -820,10 +851,22 @@ public struct ContentView: View {
                         .progressViewStyle(.linear)
                         .frame(width: 220)
                 }
-                Text(service.statusMessage ?? (service.isConnected ? "Ready" : "Waiting for Corsair K70 RGB MK.2..."))
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.68))
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Button {
+                        service.openLogFile()
+                    } label: {
+                        Image(systemName: "doc.text.magnifyingglass")
+                            .font(.system(size: 11))
+                            .foregroundColor(.white.opacity(0.55))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Open Diagnostic Log (~/Library/Logs/Aperol/aperol.log)")
+
+                    Text(service.statusMessage ?? (service.isConnected ? "Ready" : "Waiting for Corsair K70 RGB MK.2..."))
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.68))
+                        .lineLimit(1)
+                }
             }
 
             Spacer()
