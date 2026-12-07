@@ -11,10 +11,11 @@ struct AperolApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView()
-                .frame(width: 740, height: 720)
+                .frame(minWidth: 660, idealWidth: 820, maxWidth: .infinity, minHeight: 580, idealHeight: 760, maxHeight: .infinity)
                 .preferredColorScheme(.dark)
         }
-        .windowResizability(.contentSize)
+        .defaultSize(width: 820, height: 760)
+        .windowResizability(.contentMinSize)
         .windowStyle(.hiddenTitleBar)
     }
 }
@@ -26,6 +27,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             window.titlebarAppearsTransparent = true
             window.isMovableByWindowBackground = true
             window.backgroundColor = NSColor(calibratedWhite: 0.08, alpha: 1.0)
+            window.styleMask.insert(.resizable)
+            window.minSize = NSSize(width: 660, height: 580)
             window.center()
         }
     }

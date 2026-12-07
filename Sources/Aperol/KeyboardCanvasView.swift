@@ -14,6 +14,7 @@ public struct KeyboardCanvasView: View {
     public let lighting: HardwareLightingConfig
     public let topButtons: TopButtonColors
     public let isISO: Bool
+    public let brightness: Double
     public let onPaintLed: (String) -> Void
     public let onPaintZone: (K70Zone) -> Void
 
@@ -27,12 +28,14 @@ public struct KeyboardCanvasView: View {
         lighting: HardwareLightingConfig,
         topButtons: TopButtonColors,
         isISO: Bool,
+        brightness: Double = 1.0,
         onPaintLed: @escaping (String) -> Void,
         onPaintZone: @escaping (K70Zone) -> Void
     ) {
         self.lighting = lighting
         self.topButtons = topButtons
         self.isISO = isISO
+        self.brightness = brightness
         self.onPaintLed = onPaintLed
         self.onPaintZone = onPaintZone
     }
@@ -40,7 +43,8 @@ public struct KeyboardCanvasView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             canvasBody
-                .frame(height: 224)
+                .aspectRatio(K70KeyMap.canvasBounds.width / K70KeyMap.canvasBounds.height, contentMode: .fit)
+                .frame(minHeight: 190, maxHeight: 340)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
@@ -81,6 +85,7 @@ public struct KeyboardCanvasView: View {
     private func staticCanvas(phase: TimeInterval) -> some View {
         let bounds = K70KeyMap.canvasBounds
         let padding: CGFloat = 12
+        let clampedBrightness = max(0.0, min(1.0, brightness))
         let visibleLeds = K70KeyMap.allLeds.filter { isISO || !$0.isIsoOnly }
 
         return GeometryReader { geo in
@@ -108,7 +113,7 @@ public struct KeyboardCanvasView: View {
 
                 ForEach(visibleLeds) { led in
                     let frame = scaledRect(for: led, bounds: bounds, scale: scale, originX: originX, originY: originY)
-                    let ledRGB = displayRGB(for: led, bounds: bounds, phase: phase)
+                    let ledRGB = displayRGB(for: led, bounds: bounds, phase: phase).scaled(by: clampedBrightness)
                     let swiftColor = ledRGB.swiftUIColor
 
                     ZStack {
@@ -116,6 +121,8 @@ public struct KeyboardCanvasView: View {
                             .fill(Color(white: 0.14).opacity(0.85))
                         RoundedRectangle(cornerRadius: cornerRadius(for: led), style: .continuous)
                             .fill(swiftColor.opacity(0.26))
+                        RoundedRectangle(cornerRadius: cornerRadius(for: led), style: .continuous)
+                            .stroke(Color.white.opacity(0.10), lineWidth: 0.8)
                         RoundedRectangle(cornerRadius: cornerRadius(for: led), style: .continuous)
                             .stroke(swiftColor.opacity(0.95), lineWidth: led.isProtected ? 1.5 : 1.1)
 
@@ -220,7 +227,9 @@ public struct KeyboardCanvasView: View {
             let dx = normX - 0.5
             let dy = normY - 0.5
             let angle = atan2(dy, dx) / (2.0 * .pi)
-            let dirSign = (lighting.direction == .counterClockwise) ? -1.0 : 1.0
+            // Screen Y increases downward, so atan2(dy, dx) increases clockwise;
+            // subtracting phase advances constant hue clockwise, adding advances counter-clockwise.
+            let dirSign = (lighting.direction == .counterClockwise) ? 1.0 : -1.0
             let hue = angle + dirSign * t * 0.4
             return hsbColor(hue: hue)
 

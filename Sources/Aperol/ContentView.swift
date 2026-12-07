@@ -107,6 +107,8 @@ public struct ContentView: View {
                     Text(connectionSummary)
                         .font(.system(size: 11, weight: .medium, design: .monospaced))
                         .foregroundColor(.white.opacity(0.62))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 }
             }
 
@@ -240,6 +242,7 @@ public struct ContentView: View {
                 lighting: cfg,
                 topButtons: profile.topButtons,
                 isISO: service.effectiveLayout.isISO,
+                brightness: service.hardwareBrightness.scalar,
                 onPaintLed: { ledId in
                     if let led = K70KeyMap.byId[ledId], led.isProtected {
                         ui.selectedTab = .topButtons
@@ -251,6 +254,8 @@ public struct ContentView: View {
                     service.paintZone(zone, color: ui.brushRGB)
                 }
             )
+
+            lightingBrightnessCard
 
             sectionCard {
                 HStack {
@@ -594,6 +599,61 @@ public struct ContentView: View {
         Text("Runs directly on the keyboard MCU (0% macOS CPU) once written via Save Slot \(service.activeSlot).")
             .font(.system(size: 11))
             .foregroundColor(.white.opacity(0.5))
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var lightingBrightnessCard: some View {
+        let accent = Color(red: 242.0 / 255.0, green: 101.0 / 255.0, blue: 34.0 / 255.0)
+
+        return sectionCard {
+            HStack(spacing: 12) {
+                HStack(spacing: 6) {
+                    Image(systemName: service.hardwareBrightness == .off ? "sun.min" : "sun.max.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(service.hardwareBrightness == .off ? .white.opacity(0.45) : accent)
+                    Text("Brightness")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.88))
+                }
+                .fixedSize()
+
+                Slider(
+                    value: Binding(
+                        get: { Double(service.hardwareBrightness.rawValue) },
+                        set: { newVal in
+                            let step = UInt8(max(0, min(3, Int(newVal.rounded()))))
+                            if let level = NxpHardwareBrightness(rawValue: step), level != service.hardwareBrightness {
+                                service.applyHardwareBrightness(level)
+                            }
+                        }
+                    ),
+                    in: 0...3,
+                    step: 1
+                )
+                .tint(accent)
+
+                HStack(spacing: 4) {
+                    ForEach(NxpHardwareBrightness.allCases, id: \.self) { level in
+                        let selected = (service.hardwareBrightness == level)
+                        Button(level.shortLabel) {
+                            service.applyHardwareBrightness(level)
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 10, weight: selected ? .bold : .medium, design: .monospaced))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(selected ? accent.opacity(0.24) : Color.white.opacity(0.05))
+                        .foregroundColor(selected ? .white : .white.opacity(0.65))
+                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .stroke(selected ? accent.opacity(0.7) : Color.white.opacity(0.08), lineWidth: 1)
+                        )
+                    }
+                }
+                .fixedSize()
+            }
+        }
     }
 
     // MARK: - Tab 2: Top Buttons
@@ -616,9 +676,11 @@ public struct ContentView: View {
                         Text("Auto-Sync Top 3 Buttons with Primary Color")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundColor(.white)
+                            .fixedSize(horizontal: false, vertical: true)
                         Text("Keeps Profile, Brightness, and WinLock LEDs identical to the rest of the keyboard.")
                             .font(.system(size: 11))
                             .foregroundColor(.white.opacity(0.55))
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .toggleStyle(.switch)
@@ -676,6 +738,7 @@ public struct ContentView: View {
                         Text("Native 4-step backlight controller (0%, 33%, 66%, 100%).")
                             .font(.system(size: 11))
                             .foregroundColor(.white.opacity(0.55))
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer()
                     Picker("", selection: Binding(
@@ -701,6 +764,7 @@ public struct ContentView: View {
                         Text("Applies immediately; keyboard briefly re-enumerates USB.")
                             .font(.system(size: 11))
                             .foregroundColor(.white.opacity(0.55))
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer()
                     Picker("", selection: Binding(
@@ -726,6 +790,7 @@ public struct ContentView: View {
                         Text("Auto uses MCU-reported layout; uniform lighting always writes ISO keys too.")
                             .font(.system(size: 11))
                             .foregroundColor(.white.opacity(0.55))
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer()
                     Picker("", selection: Binding(
@@ -751,6 +816,7 @@ public struct ContentView: View {
                         Text("Briefly flashes hardware LEDs to confirm profile switches.")
                             .font(.system(size: 11))
                             .foregroundColor(.white.opacity(0.55))
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer()
                     ColorPicker("", selection: Binding(
@@ -783,6 +849,7 @@ public struct ContentView: View {
                         Text("WinLock key-lock is permanently forced off (`0x00`) in HID commands and `PROFILE.DAT`.")
                             .font(.system(size: 11))
                             .foregroundColor(.white.opacity(0.55))
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer()
                 }
@@ -797,6 +864,7 @@ public struct ContentView: View {
                         Text("Formats and rewrites all 3 onboard hardware slots cleanly.")
                             .font(.system(size: 11))
                             .foregroundColor(.white.opacity(0.55))
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer()
                     Button("Rebuild All 3 Slots") {
@@ -849,7 +917,7 @@ public struct ContentView: View {
                 if service.isBusy {
                     ProgressView(value: service.operationProgress)
                         .progressViewStyle(.linear)
-                        .frame(width: 220)
+                        .frame(maxWidth: 220)
                 }
                 HStack(spacing: 6) {
                     Button {
@@ -866,6 +934,8 @@ public struct ContentView: View {
                         .font(.system(size: 11, weight: .medium, design: .monospaced))
                         .foregroundColor(.white.opacity(0.68))
                         .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help(service.statusMessage ?? "")
                 }
             }
 
@@ -876,7 +946,9 @@ public struct ContentView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.regular)
+            .fixedSize()
             .disabled(!service.isConnected || service.isBusy)
+            .help("Exits live software preview and switches keyboard back to standalone onboard flash memory")
 
             Button("Save Slot \(service.activeSlot)") {
                 service.saveActiveSlotToFlash(thenQuit: false)
@@ -884,15 +956,8 @@ public struct ContentView: View {
             .buttonStyle(.borderedProminent)
             .tint(Color(red: 242.0 / 255.0, green: 101.0 / 255.0, blue: 34.0 / 255.0))
             .controlSize(.regular)
+            .fixedSize()
             .disabled(!service.isConnected || service.isBusy)
-
-            Button("Save & Quit") {
-                service.saveActiveSlotToFlash(thenQuit: true)
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.regular)
-            .disabled(!service.isConnected || service.isBusy)
-            .help("Writes active slot to SPI flash, returns to Hardware Mode, and exits (0 MB RAM)")
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 12)
