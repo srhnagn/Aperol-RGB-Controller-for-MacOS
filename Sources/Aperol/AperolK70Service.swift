@@ -404,6 +404,9 @@ public final class AperolK70Service: ObservableObject {
             return
         }
         guard isOutLightingInterface(device) else { return }
+        if connectedDevice == device {
+            return
+        }
 
         if let name = IOHIDDeviceGetProperty(device, kIOHIDProductKey as CFString) as? String {
             deviceName = name
@@ -436,89 +439,168 @@ public final class AperolK70Service: ObservableObject {
 
     // MARK: - Synchronous IOKit NXP Transport
 
-    @discardableResult
-    nonisolated private static func sendReport(_ bytes: [UInt8], to device: IOHIDDevice) -> Bool {
+    nonisolated private static func isFatalHIDError(_ kr: IOReturn) -> Bool {
+        let code = UInt32(bitPattern: kr)
+        return code == 0x10000003 // MACH_SEND_INVALID_DEST (detached device)
+            || kr == kIOReturnNoDevice
+            || kr == kIOReturnNotOpen
+            || kr == kIOReturnNotAttached
+            || kr == kIOReturnAborted
+            || kr == kIOReturnNotResponding
+    }
+
+    nonisolated private static func sendReportChecked(_ bytes: [UInt8], to device: IOHIDDevice) -> (ok: Bool, fatal: Bool) {
         let pkt = NxpProtocol.padReport(bytes)
         let kr = IOHIDDeviceSetReport(device, kIOHIDReportTypeFeature, 0, pkt, 64)
         if kr == kIOReturnSuccess {
-            return true
+            return (true, false)
+        }
+        if isFatalHIDError(kr) {
+            AperolLogger.shared.error("HID SetReport fatal [\(AperolLogger.hex(bytes, limit: 8))]: feature=0x\(String(format: "%08X", UInt32(bitPattern: kr)))")
+            return (false, true)
         }
         let krOut = IOHIDDeviceSetReport(device, kIOHIDReportTypeOutput, 0, pkt, 64)
-        if krOut != kIOReturnSuccess {
-            AperolLogger.shared.error("HID SetReport failed [\(AperolLogger.hex(bytes, limit: 8))]: feature=0x\(String(format: "%08X", UInt32(bitPattern: kr))), output=0x\(String(format: "%08X", UInt32(bitPattern: krOut)))")
+        if krOut == kIOReturnSuccess {
+            return (true, false)
         }
-        return krOut == kIOReturnSuccess
+        let fatal = isFatalHIDError(kr) || isFatalHIDError(krOut)
+        AperolLogger.shared.error("HID SetReport failed [\(AperolLogger.hex(bytes, limit: 8))]: feature=0x\(String(format: "%08X", UInt32(bitPattern: kr))), output=0x\(String(format: "%08X", UInt32(bitPattern: krOut)))")
+        return (false, fatal)
+    }
+
+    @discardableResult
+    nonisolated private static func sendReport(_ bytes: [UInt8], to device: IOHIDDevice) -> Bool {
+        sendReportChecked(bytes, to: device).ok
+    }
+
+    nonisolated private static func matchesResponseHeader(request: [UInt8], resp: [UInt8]) -> Bool {
+        guard !request.isEmpty, resp.count >= 4 else { return false }
+        if request[0] == 0xFF && request.count >= 2 {
+            return (resp[0] == 0x0E && resp[1] == 0xFF && resp[2] == request[1])
+                || (resp[0] == 0xFF && resp[1] == request[1])
+        }
+        if request[0] == 0x0E && request[1] == 0x17 && request.count >= 3 {
+            return resp[0] == 0x0E && resp[1] == 0x17 && resp[2] == request[2]
+        }
+        return resp[0] == request[0] && resp[1] == request[1]
     }
 
     nonisolated private static func queryReport(
         _ request: [UInt8],
         from device: IOHIDDevice,
-        settleUs: useconds_t = 12000
+        settleUs: useconds_t = 15000,
+        maxReadAttempts: Int = 12,
+        readIntervalUs: useconds_t = 20000
     ) -> [UInt8]? {
-        guard sendReport(request, to: device) else { return nil }
+        guard sendReportChecked(request, to: device).ok else { return nil }
         usleep(settleUs)
 
-        for attempt in 1...3 {
+        var lastStalePrefix: [UInt8]? = nil
+        for attempt in 1...maxReadAttempts {
             var resp = [UInt8](repeating: 0, count: 64)
             var len = 64
             let kr = IOHIDDeviceGetReport(device, kIOHIDReportTypeFeature, 0, &resp, &len)
             guard kr == kIOReturnSuccess else {
                 AperolLogger.shared.warn("HID GetReport failed for [\(AperolLogger.hex(request, limit: 6))] attempt \(attempt): kr=0x\(String(format: "%08X", UInt32(bitPattern: kr)))")
-                usleep(10000)
+                if isFatalHIDError(kr) || kr == kIOReturnTimeout {
+                    return nil
+                }
+                usleep(readIntervalUs)
                 continue
             }
 
-            let matchesHeader: Bool = {
-                if request[0] == 0xFF {
-                    return resp[0] == 0xFF || resp.prefix(4).contains(where: { $0 != 0 })
-                }
-                if request[0] == 0x0E && request[1] == 0x17 && request.count >= 3 {
-                    return resp[0] == 0x0E && resp[1] == 0x17 && resp[2] == request[2]
-                }
-                return resp[0] == request[0] && resp[1] == request[1]
-            }()
-
-            if matchesHeader {
+            if matchesResponseHeader(request: request, resp: resp) {
                 return resp
             }
 
-            AperolLogger.shared.warn("Stale HID report attempt \(attempt) for req [\(AperolLogger.hex(request, limit: 6))]: got [\(AperolLogger.hex(resp, limit: 8))]")
-            usleep(10000)
+            let prefix = Array(resp.prefix(8))
+            if attempt == 1 || prefix != lastStalePrefix {
+                AperolLogger.shared.warn("Stale HID report attempt \(attempt) for req [\(AperolLogger.hex(request, limit: 6))]: got [\(AperolLogger.hex(resp, limit: 8))]")
+                lastStalePrefix = prefix
+            }
+            usleep(readIntervalUs)
         }
         return nil
     }
 
     nonisolated private static func pollOperationStatus(
         dev: IOHIDDevice,
-        timeoutMs: Int = 8000,
+        initialDelayMs: Int = 35,
+        timeoutMs: Int = 10000,
         context: String = ""
     ) -> (st: UInt8, err: UInt8) {
-        usleep(25000)
+        if initialDelayMs > 0 {
+            usleep(useconds_t(initialDelayMs * 1000))
+        }
         let start = Date()
+        let statusReq = NxpProtocol.operationStatusRequestPacket()
         var lastSt: UInt8 = 0xFE
         var lastErr: UInt8 = 0xFE
+        var sendFailures = 0
         var loggedSyncInProgress = false
+        var loggedWaitingForResponse = false
 
-        while Date().timeIntervalSince(start) * 1000.0 < Double(timeoutMs) {
-            if let resp = queryReport(NxpProtocol.operationStatusRequestPacket(), from: dev, settleUs: 10000) {
-                let st = resp[4]
-                let err = resp[5]
-                lastSt = st
-                lastErr = err
-                if st == 0x0C && !loggedSyncInProgress {
-                    AperolLogger.shared.info("opStatus(\(context)) -> SyncInProgress (0x0C), waiting...")
-                    loggedSyncInProgress = true
+        while true {
+            let elapsedMs = Date().timeIntervalSince(start) * 1000.0
+            if elapsedMs >= Double(timeoutMs) { break }
+
+            let sendRes = sendReportChecked(statusReq, to: dev)
+            if sendRes.fatal {
+                AperolLogger.shared.error("opStatus(\(context)) aborted: HID device detached/unreachable")
+                return (0xFE, 0xFE)
+            }
+            if !sendRes.ok {
+                sendFailures += 1
+                if sendFailures >= 2 {
+                    return (0xFE, 0xFE)
                 }
-                // Retryable transient statuses during SPI NOR erase / write:
-                // 0x0C SyncInProgress, 0x0D SyncNotStarted, 0xFE HIDReadFailed
-                if st != 0x0C && st != 0x0D && st != 0xFE {
+                usleep(100000)
+                continue
+            }
+            sendFailures = 0
+            usleep(15000)
+
+            let readWindowStart = Date()
+            let remainingWindowMs = max(50.0, Double(timeoutMs) - Date().timeIntervalSince(start) * 1000.0)
+            let readLimitMs = min(2500.0, remainingWindowMs)
+
+            while Date().timeIntervalSince(readWindowStart) * 1000.0 < readLimitMs {
+                var resp = [UInt8](repeating: 0, count: 64)
+                var len = 64
+                let kr = IOHIDDeviceGetReport(dev, kIOHIDReportTypeFeature, 0, &resp, &len)
+                guard kr == kIOReturnSuccess else {
+                    AperolLogger.shared.warn("opStatus(\(context)) GetReport failed: kr=0x\(String(format: "%08X", UInt32(bitPattern: kr)))")
+                    if isFatalHIDError(kr) || kr == kIOReturnTimeout {
+                        return (0xFE, 0xFE)
+                    }
+                    break
+                }
+
+                if resp[0] == 0x0E && resp[1] == 0x17 && resp[2] == 0x0D {
+                    let st = resp[4]
+                    let err = resp[5]
+                    lastSt = st
+                    lastErr = err
+                    if st == 0x0C || st == 0x0D {
+                        if st == 0x0C && !loggedSyncInProgress {
+                            AperolLogger.shared.info("opStatus(\(context)) -> SyncInProgress (0x0C), waiting...")
+                            loggedSyncInProgress = true
+                        }
+                        usleep(150000)
+                        break
+                    }
                     if st != 0x00 && st != 0x04 {
                         AperolLogger.shared.warn("opStatus(\(context)) -> \(NxpProtocol.statusDescription(st)) (st=0x\(String(format: "%02X", st)), err=0x\(String(format: "%02X", err)))")
                     }
                     return (st, err)
+                } else {
+                    if !loggedWaitingForResponse {
+                        AperolLogger.shared.debug("opStatus(\(context)) waiting for MCU reply (got [\(AperolLogger.hex(resp, limit: 6))])")
+                        loggedWaitingForResponse = true
+                    }
+                    usleep(40000)
                 }
             }
-            usleep(60000)
         }
         AperolLogger.shared.error("opStatus(\(context)) timed out after \(timeoutMs)ms (last st=0x\(String(format: "%02X", lastSt)), err=0x\(String(format: "%02X", lastErr)))")
         return (lastSt, lastErr)
@@ -548,16 +630,39 @@ public final class AperolK70Service: ObservableObject {
     }
 
     @discardableResult
-    nonisolated private static func commitFlash(dev: IOHIDDevice, timeoutMs: Int = 20000) -> (ok: Bool, status: UInt8) {
-        AperolLogger.shared.info("commitFlash (0x0E)...")
-        guard sendReport(NxpProtocol.commitFlashPacket(), to: dev) else {
+    nonisolated private static func commitFlash(
+        dev: IOHIDDevice,
+        settleMs: Int = 3000,
+        timeoutMs: Int = 20000,
+        context: String = "commitFlash"
+    ) -> (ok: Bool, status: UInt8) {
+        AperolLogger.shared.info("commitFlash(\(context)) -> 0x07 0x17 0x0E (settle \(settleMs)ms)...")
+        let sendRes = sendReportChecked(NxpProtocol.commitFlashPacket(), to: dev)
+        guard sendRes.ok else {
             return (false, 0xFE)
         }
-        usleep(100000)
-        let res = pollOperationStatus(dev: dev, timeoutMs: timeoutMs, context: "commitFlash")
+        usleep(useconds_t(settleMs * 1000))
+
+        // FIFO Fence: force MCU to overwrite Feature buffer with [0E 17 01 ...] so no stale [0E 17 0D 00 00] survives
+        if let fence = queryReport(
+            NxpProtocol.maxBufferSizeRequestPacket(),
+            from: dev,
+            settleUs: 25000,
+            maxReadAttempts: 25,
+            readIntervalUs: 60000
+        ) {
+            let bufSz = NxpProtocol.parseMaxBufferSize(fence)
+            AperolLogger.shared.debug("commitFlash(\(context)) FIFO fence confirmed MCU ready (maxBuf=\(bufSz)B)")
+        } else {
+            AperolLogger.shared.warn("commitFlash(\(context)) FIFO fence timed out; polling status anyway")
+        }
+
+        let res = pollOperationStatus(dev: dev, initialDelayMs: 50, timeoutMs: timeoutMs, context: context)
         let ok = (res.st == 0x00 || res.st == 0x04)
         if !ok {
-            AperolLogger.shared.error("commitFlash failed: \(NxpProtocol.statusDescription(res.st))")
+            AperolLogger.shared.error("commitFlash(\(context)) failed: \(NxpProtocol.statusDescription(res.st))")
+        } else {
+            AperolLogger.shared.info("commitFlash(\(context)) completed cleanly (st=0x\(String(format: "%02X", res.st)))")
         }
         return (ok, res.st)
     }
@@ -570,21 +675,28 @@ public final class AperolK70Service: ObservableObject {
         AperolLogger.shared.info("clearProfile(slot=\(slot0Based + 1)) -> 0x07 0x15 null GUID")
 
         for attempt in 1...5 {
-            guard sendReport(pkt, to: dev) else {
+            let sendRes = sendReportChecked(pkt, to: dev)
+            guard sendRes.ok else {
                 return (false, "clearProfile HID write failed (attempt \(attempt))")
             }
-            let res = pollOperationStatus(dev: dev, timeoutMs: 15000, context: "clearProfile[\(slot0Based + 1)].\(attempt)")
+            let res = pollOperationStatus(dev: dev, initialDelayMs: 300, timeoutMs: 15000, context: "clearProfile[\(slot0Based + 1)].\(attempt)")
             if res.st == 0x00 || res.st == 0x04 {
-                let commitRes = commitFlash(dev: dev, timeoutMs: 20000)
+                let commitRes = commitFlash(dev: dev, settleMs: 2500, timeoutMs: 20000, context: "clearProfile[\(slot0Based + 1)]")
                 if commitRes.ok {
                     AperolLogger.shared.info("clearProfile(slot=\(slot0Based + 1)) committed cleanly")
                     return (true, "OK")
                 }
                 return (false, "clearProfile commit failed: \(NxpProtocol.statusDescription(commitRes.status))")
             }
+            if res.st == 0xFE {
+                return (false, "clearProfile failed: HIDReadFailed")
+            }
             if res.st == 0x0C {
                 AperolLogger.shared.info("clearProfile got 0x0C SyncInProgress; committing flash and retrying")
-                _ = commitFlash(dev: dev, timeoutMs: 20000)
+                let syncRes = commitFlash(dev: dev, settleMs: 2500, timeoutMs: 20000, context: "clearProfile[\(slot0Based + 1)].sync")
+                if !syncRes.ok && syncRes.status == 0xFE {
+                    return (false, "clearProfile failed: HIDReadFailed")
+                }
             } else {
                 usleep(200000)
             }
@@ -602,16 +714,23 @@ public final class AperolK70Service: ObservableObject {
         AperolLogger.shared.info("commitProfileInfo(slot=\(slot0Based + 1), guid=\(AperolLogger.hex(guid, limit: 16)), hwId=\(AperolLogger.hex(hwId, limit: 3)))")
 
         for attempt in 1...3 {
-            guard sendReport(pkt, to: dev) else {
+            let sendRes = sendReportChecked(pkt, to: dev)
+            guard sendRes.ok else {
                 return (false, "commitProfileInfo HID write failed (attempt \(attempt))")
             }
-            let res = pollOperationStatus(dev: dev, timeoutMs: 15000, context: "commitProfileInfo[\(slot0Based + 1)].\(attempt)")
+            let res = pollOperationStatus(dev: dev, initialDelayMs: 150, timeoutMs: 15000, context: "commitProfileInfo[\(slot0Based + 1)].\(attempt)")
             if res.st == 0x00 || res.st == 0x04 {
                 return (true, "OK")
             }
+            if res.st == 0xFE {
+                return (false, "commitProfileInfo failed: HIDReadFailed")
+            }
             if res.st == 0x0C {
                 AperolLogger.shared.info("commitProfileInfo got 0x0C SyncInProgress; committing flash and retrying")
-                _ = commitFlash(dev: dev, timeoutMs: 20000)
+                let syncRes = commitFlash(dev: dev, settleMs: 2500, timeoutMs: 20000, context: "commitProfileInfo.sync")
+                if !syncRes.ok && syncRes.status == 0xFE {
+                    return (false, "commitProfileInfo failed: HIDReadFailed")
+                }
             } else {
                 usleep(200000)
             }
@@ -629,19 +748,29 @@ public final class AperolK70Service: ObservableObject {
         var lastStatus: UInt8 = 0xFE
 
         while Date().timeIntervalSince(start) * 1000.0 < Double(timeoutMs) {
-            guard sendReport(openPkt, to: dev) else {
+            let sendRes = sendReportChecked(openPkt, to: dev)
+            if sendRes.fatal {
+                return (false, "openWrite(\(name)) failed: HID disconnected")
+            }
+            if !sendRes.ok {
                 usleep(150000)
                 continue
             }
-            let res = pollOperationStatus(dev: dev, timeoutMs: 4000, context: "openWrite \(name)")
+            let res = pollOperationStatus(dev: dev, initialDelayMs: 45, timeoutMs: 4000, context: "openWrite \(name)")
             lastStatus = res.st
             if res.st == 0x00 || res.st == 0x04 {
                 return (true, "OK")
             }
+            if res.st == 0xFE {
+                return (false, "openWrite(\(name)) failed: HIDReadFailed")
+            }
             if res.st == 0x03 {
                 closeFile(dev: dev)
             } else if res.st == 0x0C {
-                _ = commitFlash(dev: dev, timeoutMs: 15000)
+                let syncRes = commitFlash(dev: dev, settleMs: 2500, timeoutMs: 20000, context: "openWrite.sync")
+                if !syncRes.ok && syncRes.status == 0xFE {
+                    return (false, "openWrite(\(name)) failed: HIDReadFailed")
+                }
             } else {
                 usleep(200000)
             }
@@ -675,7 +804,7 @@ public final class AperolK70Service: ObservableObject {
                     closeFile(dev: dev)
                     return (false, "writeFile(\(name)) data packet \(p) HID write failed")
                 }
-                usleep(6000) // Safe USB HID FIFO pacing
+                usleep(12000) // Safe USB HID FIFO pacing matching iCUE/v1
             }
 
             // Send 0x09 flush ONCE per chunk, then poll status cleanly (matching iCUE 0xa5a10)
@@ -683,7 +812,7 @@ public final class AperolK70Service: ObservableObject {
                 closeFile(dev: dev)
                 return (false, "writeFile(\(name)) flush 0x09 HID write failed")
             }
-            let flushRes = pollOperationStatus(dev: dev, timeoutMs: 6000, context: "flush \(name) @\(offset)")
+            let flushRes = pollOperationStatus(dev: dev, initialDelayMs: 45, timeoutMs: 8000, context: "flush \(name) @\(offset)")
             guard flushRes.st == 0x00 || flushRes.st == 0x04 else {
                 closeFile(dev: dev)
                 return (false, "writeFile(\(name)) flush failed: \(NxpProtocol.statusDescription(flushRes.st))")
@@ -691,6 +820,7 @@ public final class AperolK70Service: ObservableObject {
             offset += batchLen
         }
         closeFile(dev: dev)
+        usleep(data.count >= 500 ? 250000 : 40000)
         return (true, "OK")
     }
 
@@ -700,9 +830,12 @@ public final class AperolK70Service: ObservableObject {
         dev: IOHIDDevice
     ) -> [UInt8]? {
         guard sendReport(NxpProtocol.openReadPacket(filename: name), to: dev) else { return nil }
-        let openRes = pollOperationStatus(dev: dev, timeoutMs: 2500, context: "openRead \(name)")
-        guard openRes.st == 0x00 else {
+        let openRes = pollOperationStatus(dev: dev, initialDelayMs: 35, timeoutMs: 2500, context: "openRead \(name)")
+        if openRes.st == 0x03 {
             closeFile(dev: dev)
+            return nil
+        }
+        guard openRes.st == 0x00 else {
             return nil
         }
 
@@ -736,7 +869,9 @@ public final class AperolK70Service: ObservableObject {
                 guard let bufResp = queryReport(
                     NxpProtocol.readBufferPacket(packetIndex1Based: UInt8(p), length: UInt8(pktLen)),
                     from: dev,
-                    settleUs: 4000
+                    settleUs: 6000,
+                    maxReadAttempts: 12,
+                    readIntervalUs: 10000
                 ) else {
                     closeFile(dev: dev)
                     return nil
@@ -766,6 +901,7 @@ public final class AperolK70Service: ObservableObject {
         hardwareQueue.async { [weak self] in
             // Always keep WinLock disabled on macOS
             _ = Self.sendReport(NxpProtocol.winLockDisabledPacket(), to: device)
+            usleep(50000)
 
             let infoResp = Self.queryReport(NxpProtocol.deviceInfoRequestPacket(), from: device)
             let parsedInfo = infoResp.flatMap { NxpProtocol.parseDeviceInfo($0) }
@@ -980,8 +1116,11 @@ public final class AperolK70Service: ObservableObject {
             let result = Self.programSingleSlot(profileSnapshot, brightness: brightnessSnapshot, dev: device, progress: onProgress)
 
             if result.ok {
+                usleep(100000)
                 _ = Self.sendReport(NxpProtocol.setCurrentProfilePacket(slot0Based: UInt8(targetSlot - 1)), to: device)
+                usleep(80000)
                 _ = Self.sendReport(NxpProtocol.operatingModePacket(software: false), to: device)
+                usleep(40000)
                 _ = Self.sendReport(NxpProtocol.hardwareBrightnessPacket(brightnessSnapshot), to: device)
                 _ = Self.sendReport(NxpProtocol.winLockDisabledPacket(), to: device)
             } else {
@@ -1053,8 +1192,11 @@ public final class AperolK70Service: ObservableObject {
             }
 
             if failureDetail == nil {
+                usleep(100000)
                 _ = Self.sendReport(NxpProtocol.setCurrentProfilePacket(slot0Based: UInt8(targetSlot - 1)), to: device)
+                usleep(80000)
                 _ = Self.sendReport(NxpProtocol.operatingModePacket(software: false), to: device)
+                usleep(40000)
                 _ = Self.sendReport(NxpProtocol.hardwareBrightnessPacket(brightnessSnapshot), to: device)
                 _ = Self.sendReport(NxpProtocol.winLockDisabledPacket(), to: device)
             }
@@ -1143,7 +1285,7 @@ public final class AperolK70Service: ObservableObject {
 
         // Step 5: Final SPI NOR flash commit (0x0E)
         progress(0.90, "Committing to SPI NOR flash...")
-        let commitRes = commitFlash(dev: dev, timeoutMs: 20000)
+        let commitRes = commitFlash(dev: dev, settleMs: 3500, timeoutMs: 20000, context: "finalCommit[\(profile.slot)]")
         guard commitRes.ok else {
             return (false, "Final commit failed: \(NxpProtocol.statusDescription(commitRes.status))")
         }

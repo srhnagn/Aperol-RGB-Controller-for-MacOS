@@ -969,6 +969,7 @@ public enum NxpProtocol {
         case .rainbowWave, .spiralRainbow, .colorShift, .colorPulse,
              .colorWave, .visor, .rain, .typeLightingKey, .typeLightingRipple:
             files.append(("lght_00.d", makeBasicEffectDFile(for: cfg)))
+            files.append(("lght_00.k", makeKFile(hwpIndices: allHwpIndices)))
             files.append(("lghtcnt.cnt", uint32LE(1)))
         }
 

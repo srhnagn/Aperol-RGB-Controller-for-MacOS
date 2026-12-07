@@ -184,7 +184,7 @@ struct NxpProtocolTestsRunner {
                 direction: dir
             )
             let files = Dictionary(uniqueKeysWithValues: NxpProtocol.buildProfileFiles(for: HardwareSlotProfile(slot: 1, lighting: cfg)))
-            check(files["lght_00.k"] == nil && files["lght_00.r"] == nil, "\(mode.rawValue) must not emit .k or .r files")
+            check(files["lght_00.k"]?.count == 4 + K70KeyMap.flashableLeds.count && files["lght_00.r"] == nil, "\(mode.rawValue) must emit 117-byte lght_00.k and no .r file")
             let d = files["lght_00.d"] ?? []
             check(d.count == 13 && d[0] == mode.effectByte, "\(mode.rawValue) lght_00.d header mismatch")
 
