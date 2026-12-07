@@ -552,13 +552,20 @@ public enum NxpProtocol {
 
     public static func statusDescription(_ st: UInt8) -> String {
         switch st {
-        case 0x00: return "OK"
-        case 0x01: return "Busy/InProgress"
-        case 0x03: return "FileAlreadyOpen"
-        case 0x04: return "EOF/OK"
-        case 0x05: return "FileNotFound"
-        case 0x0C: return "CommitRequired"
-        case 0x0D: return "Timeout/NotReady"
+        case 0x00: return "Ok"
+        case 0x01: return "CanNotCreate"
+        case 0x02: return "NotOpened"
+        case 0x03: return "NotClosed"
+        case 0x04: return "NoContainer"
+        case 0x05: return "ParameterError"
+        case 0x06: return "WrongProfileNumber"
+        case 0x07: return "WriteError"
+        case 0x08: return "ReadError"
+        case 0x09: return "CloseError"
+        case 0x0A: return "StorageError"
+        case 0x0B: return "StorageFull"
+        case 0x0C: return "SyncInProgress"
+        case 0x0D: return "SyncNotStarted"
         case 0xFE: return "HIDReadFailed"
         default: return String(format: "Status(0x%02X)", st)
         }

@@ -359,7 +359,8 @@ public final class AperolK70Service: ObservableObject {
         self.hidManager = manager
 
         let matchingCriteria: [String: Any] = [
-            kIOHIDVendorIDKey: Self.corsairVendorID
+            kIOHIDVendorIDKey: Self.corsairVendorID,
+            kIOHIDPrimaryUsagePageKey: 0xFFC2
         ]
         IOHIDManagerSetDeviceMatching(manager, matchingCriteria as CFDictionary)
 
@@ -471,6 +472,9 @@ public final class AperolK70Service: ObservableObject {
                 if request[0] == 0xFF {
                     return resp[0] == 0xFF || resp.prefix(4).contains(where: { $0 != 0 })
                 }
+                if request[0] == 0x0E && request[1] == 0x17 && request.count >= 3 {
+                    return resp[0] == 0x0E && resp[1] == 0x17 && resp[2] == request[2]
+                }
                 return resp[0] == request[0] && resp[1] == request[1]
             }()
 
@@ -493,6 +497,7 @@ public final class AperolK70Service: ObservableObject {
         let start = Date()
         var lastSt: UInt8 = 0xFE
         var lastErr: UInt8 = 0xFE
+        var loggedSyncInProgress = false
 
         while Date().timeIntervalSince(start) * 1000.0 < Double(timeoutMs) {
             if let resp = queryReport(NxpProtocol.operationStatusRequestPacket(), from: dev, settleUs: 10000) {
@@ -500,15 +505,20 @@ public final class AperolK70Service: ObservableObject {
                 let err = resp[5]
                 lastSt = st
                 lastErr = err
-                // Retryable transient statuses during SPI NOR erase / write: 0x01 Busy, 0x0D NotReady/Timeout, 0xFE ReadFail
-                if st != 0x01 && st != 0x0D && st != 0xFE {
+                if st == 0x0C && !loggedSyncInProgress {
+                    AperolLogger.shared.info("opStatus(\(context)) -> SyncInProgress (0x0C), waiting...")
+                    loggedSyncInProgress = true
+                }
+                // Retryable transient statuses during SPI NOR erase / write:
+                // 0x0C SyncInProgress, 0x0D SyncNotStarted, 0xFE HIDReadFailed
+                if st != 0x0C && st != 0x0D && st != 0xFE {
                     if st != 0x00 && st != 0x04 {
                         AperolLogger.shared.warn("opStatus(\(context)) -> \(NxpProtocol.statusDescription(st)) (st=0x\(String(format: "%02X", st)), err=0x\(String(format: "%02X", err)))")
                     }
                     return (st, err)
                 }
             }
-            usleep(50000)
+            usleep(60000)
         }
         AperolLogger.shared.error("opStatus(\(context)) timed out after \(timeoutMs)ms (last st=0x\(String(format: "%02X", lastSt)), err=0x\(String(format: "%02X", lastErr)))")
         return (lastSt, lastErr)
@@ -538,11 +548,12 @@ public final class AperolK70Service: ObservableObject {
     }
 
     @discardableResult
-    nonisolated private static func commitFlash(dev: IOHIDDevice, timeoutMs: Int = 15000) -> (ok: Bool, status: UInt8) {
+    nonisolated private static func commitFlash(dev: IOHIDDevice, timeoutMs: Int = 20000) -> (ok: Bool, status: UInt8) {
         AperolLogger.shared.info("commitFlash (0x0E)...")
         guard sendReport(NxpProtocol.commitFlashPacket(), to: dev) else {
             return (false, 0xFE)
         }
+        usleep(100000)
         let res = pollOperationStatus(dev: dev, timeoutMs: timeoutMs, context: "commitFlash")
         let ok = (res.st == 0x00 || res.st == 0x04)
         if !ok {
@@ -564,7 +575,7 @@ public final class AperolK70Service: ObservableObject {
             }
             let res = pollOperationStatus(dev: dev, timeoutMs: 15000, context: "clearProfile[\(slot0Based + 1)].\(attempt)")
             if res.st == 0x00 || res.st == 0x04 {
-                let commitRes = commitFlash(dev: dev, timeoutMs: 15000)
+                let commitRes = commitFlash(dev: dev, timeoutMs: 20000)
                 if commitRes.ok {
                     AperolLogger.shared.info("clearProfile(slot=\(slot0Based + 1)) committed cleanly")
                     return (true, "OK")
@@ -572,8 +583,8 @@ public final class AperolK70Service: ObservableObject {
                 return (false, "clearProfile commit failed: \(NxpProtocol.statusDescription(commitRes.status))")
             }
             if res.st == 0x0C {
-                AperolLogger.shared.info("clearProfile got 0x0C CommitRequired; committing flash and retrying")
-                _ = commitFlash(dev: dev, timeoutMs: 15000)
+                AperolLogger.shared.info("clearProfile got 0x0C SyncInProgress; committing flash and retrying")
+                _ = commitFlash(dev: dev, timeoutMs: 20000)
             } else {
                 usleep(200000)
             }
@@ -590,7 +601,7 @@ public final class AperolK70Service: ObservableObject {
         let pkt = NxpProtocol.commitProfileInfoPacket(slot0Based: slot0Based, guid: guid, hwId: hwId)
         AperolLogger.shared.info("commitProfileInfo(slot=\(slot0Based + 1), guid=\(AperolLogger.hex(guid, limit: 16)), hwId=\(AperolLogger.hex(hwId, limit: 3)))")
 
-        for attempt in 1...5 {
+        for attempt in 1...3 {
             guard sendReport(pkt, to: dev) else {
                 return (false, "commitProfileInfo HID write failed (attempt \(attempt))")
             }
@@ -599,13 +610,13 @@ public final class AperolK70Service: ObservableObject {
                 return (true, "OK")
             }
             if res.st == 0x0C {
-                AperolLogger.shared.info("commitProfileInfo got 0x0C CommitRequired; committing flash and retrying")
-                _ = commitFlash(dev: dev, timeoutMs: 15000)
+                AperolLogger.shared.info("commitProfileInfo got 0x0C SyncInProgress; committing flash and retrying")
+                _ = commitFlash(dev: dev, timeoutMs: 20000)
             } else {
                 usleep(200000)
             }
         }
-        return (false, "commitProfileInfo failed after 5 attempts")
+        return (false, "commitProfileInfo failed after 3 attempts")
     }
 
     nonisolated private static func openFileForWrite(
@@ -690,7 +701,7 @@ public final class AperolK70Service: ObservableObject {
     ) -> [UInt8]? {
         guard sendReport(NxpProtocol.openReadPacket(filename: name), to: dev) else { return nil }
         let openRes = pollOperationStatus(dev: dev, timeoutMs: 2500, context: "openRead \(name)")
-        guard openRes.st == 0x00 || openRes.st == 0x04 else {
+        guard openRes.st == 0x00 else {
             closeFile(dev: dev)
             return nil
         }
@@ -1094,6 +1105,8 @@ public final class AperolK70Service: ObservableObject {
             }
         }
 
+        AperolLogger.shared.info("programSingleSlot(slot=\(profile.slot), mode=\(resolvedProfile.lighting.mode.displayName), maxBuf=\(maxBuf)B)")
+
         // Step 1: Clear existing slot directory & old files (matches iCUE writeProfilePackage -> clearProfile)
         progress(0.08, "Clearing old slot data...")
         let clearRes = clearProfile(slot0Based: slot0, dev: dev)
@@ -1130,7 +1143,7 @@ public final class AperolK70Service: ObservableObject {
 
         // Step 5: Final SPI NOR flash commit (0x0E)
         progress(0.90, "Committing to SPI NOR flash...")
-        let commitRes = commitFlash(dev: dev, timeoutMs: 15000)
+        let commitRes = commitFlash(dev: dev, timeoutMs: 20000)
         guard commitRes.ok else {
             return (false, "Final commit failed: \(NxpProtocol.statusDescription(commitRes.status))")
         }

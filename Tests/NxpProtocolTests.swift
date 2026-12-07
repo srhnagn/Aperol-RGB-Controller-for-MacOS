@@ -270,7 +270,11 @@ struct NxpProtocolTestsRunner {
 
         let commit = NxpProtocol.commitProfileInfoPacket(slot0Based: 2, guid: [], hwId: [])
         check(commit[23] == 0x01, "commitProfileInfo flag byte 23 must be 0x01")
-        check(NxpProtocol.statusDescription(0x00) == "OK", "statusDescription 0x00 mismatch")
-        check(NxpProtocol.statusDescription(0x0C) == "CommitRequired", "statusDescription 0x0C mismatch")
+        check(NxpProtocol.statusDescription(0x00) == "Ok", "statusDescription 0x00 mismatch")
+        check(NxpProtocol.statusDescription(0x01) == "CanNotCreate", "statusDescription 0x01 mismatch")
+        check(NxpProtocol.statusDescription(0x03) == "NotClosed", "statusDescription 0x03 mismatch")
+        check(NxpProtocol.statusDescription(0x04) == "NoContainer", "statusDescription 0x04 mismatch")
+        check(NxpProtocol.statusDescription(0x0C) == "SyncInProgress", "statusDescription 0x0C mismatch")
+        check(NxpProtocol.statusDescription(0x0D) == "SyncNotStarted", "statusDescription 0x0D mismatch")
     }
 }
