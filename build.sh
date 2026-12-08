@@ -38,7 +38,7 @@ if [[ "$RUN_TESTS" -eq 1 ]]; then
     ./build/NxpProtocolTests
 fi
 
-echo "▸ Compiling Aperol RGB Controller v2.0.4 for Apple Silicon (macOS 14+)..."
+echo "▸ Compiling Aperol RGB Controller v2.0.5 for Apple Silicon (macOS 14+)..."
 swiftc -O \
     -target arm64-apple-macosx14.0 \
     -sdk "$(xcrun --show-sdk-path)" \
@@ -83,9 +83,9 @@ cat <<EOF > "$APP_BUNDLE/Contents/Info.plist"
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.0.4</string>
+    <string>2.0.5</string>
     <key>CFBundleVersion</key>
-    <string>6</string>
+    <string>7</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>LSMinimumSystemVersion</key>

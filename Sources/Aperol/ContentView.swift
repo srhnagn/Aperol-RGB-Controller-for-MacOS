@@ -19,6 +19,7 @@ private final class AperolUIState: ObservableObject {
     @Published var showRebuildConfirmation: Bool = false
     @Published var renamingPreset: ColorPreset? = nil
     @Published var renameDraft: String = ""
+    @Published var isHoveringHardwareMode: Bool = false
 }
 
 public struct ContentView: View {
@@ -941,20 +942,65 @@ public struct ContentView: View {
 
             Spacer()
 
-            Button("Hardware Mode") {
-                service.releaseToHardwareMode()
+            let aperolAccent = Color(red: 242.0 / 255.0, green: 101.0 / 255.0, blue: 34.0 / 255.0)
+            let canReturnToHardware = service.isConnected && !service.isBusy && service.isStreaming
+
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(service.isStreaming ? aperolAccent : Color.green.opacity(0.85))
+                    .frame(width: 6, height: 6)
+                Text(service.isStreaming ? "LIVE" : "HW")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundColor(service.isStreaming ? aperolAccent : Color.white.opacity(0.75))
             }
-            .buttonStyle(.bordered)
-            .controlSize(.regular)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(service.isStreaming ? aperolAccent.opacity(0.16) : Color.white.opacity(0.05))
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .stroke(service.isStreaming ? aperolAccent.opacity(0.45) : Color.white.opacity(0.10), lineWidth: 1)
+            )
             .fixedSize()
-            .disabled(!service.isConnected || service.isBusy)
-            .help("Exits live software preview and switches keyboard back to standalone onboard flash memory")
+            .help(service.isStreaming ? "Keyboard is showing live unsaved USB preview" : "Keyboard is running standalone onboard flash memory")
+
+            Button {
+                service.releaseToHardwareMode()
+            } label: {
+                Text("Hardware Mode")
+                    .font(.system(size: 12, weight: canReturnToHardware ? .semibold : .medium))
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 5)
+                    .background(
+                        canReturnToHardware
+                            ? aperolAccent.opacity(ui.isHoveringHardwareMode ? 0.28 : 0.16)
+                            : Color.white.opacity(0.04)
+                    )
+                    .foregroundColor(canReturnToHardware ? .white : .white.opacity(0.38))
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .stroke(
+                                canReturnToHardware
+                                    ? aperolAccent.opacity(ui.isHoveringHardwareMode ? 0.85 : 0.55)
+                                    : Color.white.opacity(0.08),
+                                lineWidth: 1
+                            )
+                    )
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .disabled(!canReturnToHardware)
+            .onHover { hovering in
+                ui.isHoveringHardwareMode = hovering
+            }
+            .help("Discard live preview and return keyboard to saved onboard flash memory")
 
             Button("Save Slot \(service.activeSlot)") {
                 service.saveActiveSlotToFlash(thenQuit: false)
             }
             .buttonStyle(.borderedProminent)
-            .tint(Color(red: 242.0 / 255.0, green: 101.0 / 255.0, blue: 34.0 / 255.0))
+            .tint(aperolAccent)
             .controlSize(.regular)
             .fixedSize()
             .disabled(!service.isConnected || service.isBusy)
